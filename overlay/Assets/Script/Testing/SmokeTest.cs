@@ -241,6 +241,7 @@ namespace YARG.Testing
                     YARG.Gameplay.VocalBattle.VocalParts.SetGuessedArtist(profile, song, artistLook);
                 }
                 _vocalsLook = vocalsLook;
+                _personPlays = latePlayer;
 
                 // (-yarg-smoke-battle: a second singer, head to head. With -yarg-smoke-artist they
                 // are the song's first artist; without, the two trade lines.)
@@ -982,6 +983,11 @@ namespace YARG.Testing
             SongSetupPanel.CloseFromMenu();
             await UniTask.NextFrame();
 
+            if (_personPlays && DifficultySelectMenu.Current != null && !await CheckEasySinging())
+            {
+                return false;
+            }
+
             // A singer: the Vocal Challenge list
             if (_vocalsLook && DifficultySelectMenu.Current != null)
             {
@@ -1013,6 +1019,53 @@ namespace YARG.Testing
         }
 
         private bool _vocalsLook;
+        private bool _personPlays;
+
+        /// <summary>
+        /// A person (not the bot) chooses Sing on the screen before a song: the profile becomes a
+        /// singer, is given a microphone without being asked, and goes back to its instrument.
+        /// </summary>
+        private async UniTask<bool> CheckEasySinging()
+        {
+            _step = "choosing Sing before a song";
+            if (YARG.Audio.EasyMic.Rank("USB Audio Device") >= YARG.Audio.EasyMic.Rank("Built-in Microphone") ||
+                YARG.Audio.EasyMic.Rank("Monitor of Built-in Audio") < 9 || YARG.Audio.EasyMic.Rank("Stereo Mix (Realtek)") < 9 ||
+                YARG.Audio.EasyMic.Rank("This phone's mic") >= 8 || YARG.Audio.EasyMic.Rank("Rate Converter Plugin Using Speex Resampler") < 8)
+            {
+                Finish(false, "microphones are ranked wrong");
+                return false;
+            }
+
+            var player = PlayerContainer.Players[0];
+            var free = YARG.Audio.EasyMic.Free(player);
+            Note($"Microphones on this machine: {(free.Count == 0 ? "none" : string.Join(", ", free.Select(m => m.name)))}");
+
+            DifficultySelectMenu.Current.SwitchSingingNow(true);
+            await UniTask.Delay(TimeSpan.FromSeconds(1.0), ignoreTimeScale: true);
+            bool singer = player.Profile.GameMode == GameMode.Vocals;
+            var mic = player.Bindings?.Microphone;
+            bool usable = free.Any(m => YARG.Audio.EasyMic.Rank(m.name) < 8);
+            DifficultySelectMenu.Current.OpenMicrophoneList();
+            await UniTask.Delay(TimeSpan.FromSeconds(1.0), ignoreTimeScale: true);
+            await Screenshot("microphone.png");
+
+            DifficultySelectMenu.Current.SwitchSingingNow(false);
+            await UniTask.Delay(TimeSpan.FromSeconds(0.5), ignoreTimeScale: true);
+            if (!singer || player.Profile.GameMode != GameMode.FiveFretGuitar)
+            {
+                Finish(false, $"Sing made the profile a singer: {singer}; back to guitar afterwards: {player.Profile.GameMode == GameMode.FiveFretGuitar}");
+                return false;
+            }
+            if (usable && mic == null)
+            {
+                Finish(false, "a microphone was free, but the singer was not given one");
+                return false;
+            }
+            Note(mic != null
+                ? $"Sing chosen before the song: the profile was given '{mic.DisplayName}' without being asked, then went back to guitar"
+                : "Sing chosen before the song: no usable microphone on this machine, so none was given; the profile went back to guitar");
+            return true;
+        }
 
         /// <summary>
         /// Plays the song as a person would whose controller is <paramref name="lateMs"/> late:

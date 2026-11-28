@@ -414,6 +414,26 @@ the like stay, since they tell two versions apart. This tidies what the song alr
 not look names up online, so a song whose files name the wrong artist still shows the wrong artist
 (fix its `song.ini`, or convert it again with YARG Converter, which does look names up).
 
+### Singing without setting anything up
+
+On every system (Android, Windows, macOS, Linux):
+
+- **Sing from any profile.** On the screen before a song, open **Instrument** and choose **Sing
+  (microphone)**. The profile becomes a singer for now; **Play an instrument instead** in the same
+  list takes it back. No trip to Profiles.
+- **The microphone is picked for you.** A singer with no microphone is given the best one nobody
+  else is using: a USB microphone first, then a headset, then the phone's or computer's own. A
+  message says which. The same happens when a profile's Instrument Type is changed to Vocals in
+  Profiles, and as a last resort when the song starts.
+- **A Microphone row** on a singer's screen before a song shows the microphone in use. Open it to
+  pick another (only microphones are listed, not controllers), to **Test the microphone**, or to
+  reach phones joined over Wi-Fi under **More devices**.
+
+On a phone the first time, Android asks whether YARG may use the microphone; say yes. On a
+computer, if no microphone can be opened, check the system's privacy settings (Windows: Settings >
+Privacy & security > Microphone, with desktop apps allowed; macOS: System Settings > Privacy &
+Security > Microphone).
+
 ### Renaming a profile and changing its settings with a controller or guitar
 
 On **Profiles**, move to a profile and press **green** (Cross on a gamepad). The button bar now

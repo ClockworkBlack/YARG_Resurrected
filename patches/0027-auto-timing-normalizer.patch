@@ -268,11 +268,208 @@ index d663104..b89e095 100644
              }
  
              if (!GameManager.IsSeekingReplay)
+diff --git a/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs b/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
+index 0b0c2a9..aebca82 100644
+--- a/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
++++ b/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
+@@ -35,7 +35,8 @@ namespace YARG.Menu.DifficultySelect
+             Main,
+             Instrument,
+             Difficulty,
+-            Modifiers
++            Modifiers,
++            Microphone
+         }
+ 
+         [SerializeField]
+@@ -268,6 +269,9 @@ namespace YARG.Menu.DifficultySelect
+                 case State.VocalChallenge:
+                     CreateVocalChallengeMenu();
+                     break;
++                case State.Microphone:
++                    CreateMicrophoneMenu();
++                    break;
+             }
+ 
+             // Nothing under the cursor yet: the screen's own artist, no explanation
+@@ -281,6 +285,12 @@ namespace YARG.Menu.DifficultySelect
+         {
+             var player = CurrentPlayer;
+ 
++            // A singer with no microphone is given the best one nobody else is using
++            if (player.IsMissingMicrophone)
++            {
++                YARG.Audio.EasyMic.TryGive(player, true);
++            }
++
+             if (player.IsMissingMicrophone)
+             {
+                 ShowWarning(Localize.Key("Menu.DifficultySelect.WarningVocalistNoMicrophone"));
+@@ -329,6 +339,19 @@ namespace YARG.Menu.DifficultySelect
+                     UpdateForPlayer();
+                 });
+ 
++                // The singer's microphone: which one, change it, test it
++                if (player.Profile.GameMode == GameMode.Vocals && !player.Profile.IsBot)
++                {
++                    var mic = player.Bindings?.Microphone;
++                    _nextHint = "The microphone you sing into. The game picks one for you; open this to use another one or to test it.";
++                    CreateItem("Microphone", mic != null ? mic.DisplayName : "None found: open to choose",
++                        _lastMenuState == State.Microphone, () =>
++                    {
++                        _menuState = State.Microphone;
++                        UpdateForPlayer();
++                    });
++                }
++
+                 // Vocal Challenge: the whole song, one artist's part, or trade lines with another
+                 // singer (this row was Rap Mode, Sing-Off and Whose Lines)
+                 if (player.Profile.GameMode == GameMode.Vocals)
+@@ -507,6 +530,99 @@ namespace YARG.Menu.DifficultySelect
+             }
+         }
+ 
++        // ------------------------------------------------------------------ microphone
++
++        private void CreateMicrophoneMenu()
++        {
++            var player = CurrentPlayer;
++            var current = player.Bindings?.Microphone;
++            bool any = false;
++
++            if (current != null)
++            {
++                any = true;
++                _nextHint = "The microphone you are using now.";
++                CreateItem(current.DisplayName + CurrentMark(true), true, () =>
++                {
++                    _menuState = State.Main;
++                    UpdateForPlayer();
++                });
++            }
++
++            foreach (var mic in YARG.Audio.EasyMic.Free(player))
++            {
++                if (current != null && string.Equals(mic.name, current.DisplayName, StringComparison.OrdinalIgnoreCase))
++                {
++                    continue;
++                }
++
++                any = true;
++                var choice = mic;
++                _nextHint = "Sing into this microphone instead.";
++                CreateItem(choice.name, current == null && !any, () =>
++                {
++                    if (!YARG.Audio.EasyMic.Use(player, choice.id, choice.name))
++                    {
++                        ToastManager.ToastWarning("That microphone could not be opened. " + (Application.isMobilePlatform
++                            ? "Check that YARG is allowed to use the microphone."
++                            : "Check that microphone access is allowed in the system's privacy settings."));
++                    }
++                    _menuState = State.Main;
++                    UpdateForPlayer();
++                });
++            }
++
++            if (!any)
++            {
++                ShowWarning(Application.isMobilePlatform
++                    ? "No microphone found. Allow YARG to use the microphone when the phone asks, then open this again."
++                    : "No microphone found. Plug one in (or allow microphone access in the system's privacy settings), then open this again.");
++            }
++
++            _nextHint = "Hear and see what the microphone picks up, before the song.";
++            CreateItem("Test the microphone", !any, () =>
++            {
++                YARG.Audio.MicTest.OpenFromMenu();
++            });
++
++            _nextHint = "Phones joined over Wi-Fi, and everything else that can be plugged in.";
++            CreateItem("More devices (controllers, phones)", false, () =>
++            {
++                _menuState = State.Main;
++                AddDeviceHere(player);
++            });
++        }
++
++        /// <summary>(For the play test) The Sing choice of the instrument list, and the Microphone list.</summary>
++        public void SwitchSingingNow(bool sing) => SwitchSinging(sing);
++
++        public void OpenMicrophoneList()
++        {
++            _menuState = State.Microphone;
++            UpdateForPlayer();
++        }
++
++        /// <summary>Switches the profile between singing and the instrument it played before, on this screen.</summary>
++        private void SwitchSinging(bool sing)
++        {
++            var profile = CurrentPlayer.Profile;
++            if (sing)
++            {
++                YARG.Audio.EasyMic.RememberMode(profile.Id, profile.GameMode);
++                profile.GameMode = GameMode.Vocals;
++            }
++            else
++            {
++                profile.GameMode = YARG.Audio.EasyMic.ModeBefore(profile.Id);
++            }
++
++            profile.CurrentInstrument = profile.GameMode.PossibleInstruments()[0];
++            FiltersMenu.ResetIntensityFiltersForProfile(profile);
++            _menuState = State.Main;
++            // (Works out the instruments again, and gives a singer a microphone)
++            ChangePlayer(0);
++        }
++
+         private void CreateInstrumentMenu()
+         {
+             foreach (var instrument in _possibleInstruments)
+@@ -533,6 +649,26 @@ namespace YARG.Menu.DifficultySelect
+                     UpdateForPlayer();
+                 });
+             }
++
++            // Sing instead (or go back to the instrument), without a trip to Profiles
++            var song = GlobalVariables.State.CurrentSong;
++            if (!CurrentPlayer.Profile.IsBot)
++            {
++                if (CurrentPlayer.Profile.GameMode != GameMode.Vocals)
++                {
++                    if (song != null && song.HasInstrument(Instrument.Vocals))
++                    {
++                        _nextHint = "Sing or rap this song with a microphone. The game picks a microphone for you; your profile goes back to its instrument whenever you choose it here.";
++                        CreateItem("Sing (microphone)", false, () => SwitchSinging(true));
++                    }
++                }
++                else
++                {
++                    var before = YARG.Audio.EasyMic.ModeBefore(CurrentPlayer.Profile.Id);
++                    _nextHint = "Put the microphone down and play " + before.ToLocalizedName() + " again.";
++                    CreateItem("Play an instrument instead (" + before.ToLocalizedName() + ")", false, () => SwitchSinging(false));
++                }
++            }
+         }
+ 
+         private void CreateDifficultyMenu()
 diff --git a/Assets/Script/Menu/ProfileList/ProfileView.cs b/Assets/Script/Menu/ProfileList/ProfileView.cs
-index fd73d98..047816b 100644
+index fd73d98..cc9b182 100644
 --- a/Assets/Script/Menu/ProfileList/ProfileView.cs
 +++ b/Assets/Script/Menu/ProfileList/ProfileView.cs
-@@ -607,6 +607,19 @@ namespace YARG.Menu.ProfileList
+@@ -557,6 +557,12 @@ namespace YARG.Menu.ProfileList
+                 Profile.CurrentInstrument = Profile.GameMode.PossibleInstruments()[0];
+                 YARG.Menu.Filters.FiltersMenu.ResetIntensityFiltersForProfile(Profile);
+                 UpdateDisplay(Profile);
++                // (A profile turned into a singer gets a microphone straight away)
++                var singer = PlayerContainer.GetPlayerFromProfile(Profile);
++                if (singer != null && singer.IsMissingMicrophone)
++                {
++                    YARG.Audio.EasyMic.TryGive(singer, true);
++                }
+                 After(() => Reopen(typeRow));
+             });
+             int engineRow = rows++;
+@@ -607,6 +613,19 @@ namespace YARG.Menu.ProfileList
                      return UniTask.CompletedTask;
                  }));
              }

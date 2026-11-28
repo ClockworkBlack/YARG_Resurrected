@@ -133,6 +133,19 @@ namespace YARG.Gameplay.VocalBattle
         public static void Setup(GameManager gameManager, SongChart chart, IReadOnlyList<YargPlayer> players)
         {
             Reset();
+
+            // (A singer who reached the song without a microphone gets the best free one)
+            if (players != null && (gameManager == null || gameManager.ReplayInfo == null))
+            {
+                foreach (var player in players)
+                {
+                    if (!player.SittingOut && player.IsMissingMicrophone)
+                    {
+                        YARG.Audio.EasyMic.TryGive(player, false);
+                    }
+                }
+            }
+
             try
             {
                 if (gameManager == null || chart == null || players == null ||
