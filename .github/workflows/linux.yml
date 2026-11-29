@@ -237,6 +237,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: linux-build-${{ github.run_number }}
+          # Tag the commit this was built from (without it, GitHub tags the default branch)
+          target_commitish: ${{ github.sha }}
           name: YARG Resurrected for Linux and Chromebook, build ${{ github.run_number }}
           # The tag marks the commit this build was made from (not whatever main is at)
           target_commitish: ${{ github.sha }}
