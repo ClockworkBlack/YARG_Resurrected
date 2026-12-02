@@ -5,7 +5,8 @@ ready-to-play song folder into `Internal storage/YARG/songs/Converted/<Artist - 
 
 | File | What it is |
 |---|---|
-| `notes.chart` | Tempo map, 5-fret guitar and bass on Easy / Medium / Hard / Expert, Star Power, practice sections, lyrics |
+| `notes.mid` | Tempo map, 5-fret guitar and bass on Easy / Medium / Hard / Expert, Star Power, practice sections, and, when lyrics were added, a singable vocals part (plus one harmony part per singer when the lyrics name two or three singers) |
+| `vocalists.txt` | Who sings which line, when the lyrics name several singers. The game's **Song Setup > Sing as** reads it |
 | `song.ini` | Title, artist, album, year, genre, length, preview point, difficulty rating |
 | `song.mp3` / `.wav` / `.ogg` / `.opus` | The audio. MP3, WAV, OGG and OPUS are copied as they are; FLAC and anything else is saved as WAV |
 | `album.jpg` / `.png` | Cover art, when the audio file has one embedded |
@@ -22,6 +23,11 @@ the one-time download of the instrument-separation model.
    - **Find online** searches [LRCLIB](https://lrclib.net) for time-synced lyrics by title and artist.
    - **Open .lrc** loads a lyrics file you already have.
    - **Paste** lyrics into the box. If they have no `[mm:ss.xx]` times, press **Tap to sync**: the song plays and you tap once as each line starts.
+
+   To let players choose which singer to sing as, say who sings each part: put a header line
+   such as `[Verse 1: Beyoncé]`, `[Chorus: Kelly & Michelle]` or `[Chorus]` (everyone) above it,
+   or start lines with `Name:`. Headers survive Tap to sync. Lines credited to the band itself
+   (the artist name) count as everyone's.
 4. **Split into instruments** (optional, recommended). Press *Download the separation model*
    once (136 MB, Wi-Fi recommended; it resumes if interrupted). With the box ticked, the app
    first separates the song into guitar, bass, drums, vocals, piano and "other", makes the
@@ -57,18 +63,20 @@ unzip. YARG just has to scan for it once.
 4. Find the song: in the music library press **Search** and type the title, or sort by
    **Charter** and look under **YARG Converter (auto)**, where all converted songs are grouped.
 5. Pick a profile and difficulty and play. Guitar and bass charts are in the song on
-   Easy / Medium / Hard / Expert; vocals only if lyrics were added.
+   Easy / Medium / Hard / Expert; vocals only if lyrics were added. For a song with several
+   named singers, tap **SONG SETUP** on the difficulty screen and press **Sing as** to sing one
+   singer's lines (see the main README).
 
 **Doing it from a computer, or moving songs to another phone**
 
-Copy the whole song folder (the one with `notes.chart`, `song.ini` and the audio in it) into
+Copy the whole song folder (the one with `notes.mid`, `song.ini` and the audio in it) into
 `Internal storage/YARG/songs/` on the phone, keeping the folder together, then scan as above.
 A folder with only some of the files won't show up.
 
 **If the song doesn't show up**
 
 - Scan again after the converter says **Done**; a scan that ran before then won't have it.
-- Check the folder in a file manager: it must contain `notes.chart`, `song.ini` and a `song.*`
+- Check the folder in a file manager: it must contain `notes.mid`, `song.ini` and a `song.*`
   audio file. If it is empty, the conversion was cancelled: convert again.
 - If a scan ends with a **"Some Songs Could Not Be Scanned"** message, it lists the songs it
   couldn't read and why.
@@ -108,9 +116,39 @@ The app listens about 86 times a second and works in five steps.
 The **How many notes** choice (Fewer / Standard / More) moves the bar for how strong a sound
 has to be to become a note.
 
+**Playable on every level.** After the notes are chosen, notes too close together for a level
+are thinned out by real time, not by grid position, so a slow song read at double tempo is
+not crammed: at least 95 ms apart on Expert (140 ms for the same fret twice), 130 ms on Hard,
+200 ms on Medium, 300 ms on Easy. Every note is marked as strummed or as a hammer-on, so the
+game never guesses: hammer-ons only on Hard and Expert, only for a single note on a new fret
+that comes quickly (within 150-170 ms) after a note without a sustain. Everything else is
+strummed. Hi-hats ticking away in sixteenths (trap hats in R&B, say) need to be much stronger
+than a pitched sound to become a note, at every grid position.
+
 These are machine-made charts. Made from the full mix, expect them to follow the song's rhythm
 and harmony rather than exactly what the guitarist plays; made from the separated guitar they
 follow the guitar itself, as far as the separation got it right.
+
+### Vocals and lyrics
+
+The lyrics become a vocals part you can sing, not just words on the screen.
+
+- **With Split into instruments on**, the separated vocals are listened to. The whole lyrics
+  file is first moved as one if it was timed early or late (up to 2 s). Each line then starts
+  where the voice comes in near its time and ends where the singing of it stops, so a line
+  never runs on past its singing or into the next line. Words are split into syllables
+  ("ba-by"), and the syllables of a line are lined up with the new sounds the voice makes, all
+  at once, so one missed sound does not push the rest of the line out of step. Each note
+  takes the sung pitch; a syllable that moves to another note and holds it becomes a slide.
+  Lines delivered faster than about 5.5 syllables a second, or with no clear pitch, are rap
+  or speech: spoken notes, scored on timing only.
+- **Without it**, each line is paced at singing speed (about 0.4 s a syllable, never faster
+  than the time to the next line allows), as spoken notes.
+- Lines timed after the song ends (lyrics for a longer version) are left out. Word times in
+  an enhanced `.lrc` (`<mm:ss.xx>` before words) are used as they are.
+- **Singers.** When the lyrics name two or three singers, the song also gets a harmony part
+  per singer (their lines plus the lines everyone sings) and a `vocalists.txt`, which the
+  game's Song Setup uses to offer **Sing as: <name>**.
 
 ### The separation model
 
@@ -163,6 +201,24 @@ For separation, three things are checked on every build:
      times the song's length on a 4-core build machine, depending on the run. There are no "right answers" for this song, so this shows
      the whole chain working on real music, not how good the chart feels to play. The resulting
      song folder is attached to each build as the `sample-song` artifact.
+
+**Vocals** (`core-test/VocalTest.java`): a synthetic singer with known syllables, notes, runs
+and a rapped line, sung by three named singers, with a lyrics file whose line times are off by
+-0.2 to +0.1 s (and, in two runs, 0.45 s late or 0.3 s early all through, one with reverb and
+leaked drums and keys as a real separation leaves). Every run: median syllable start error
+6-7 ms, 100% within 80 ms, every line ends within 0.2 s of where its singing ends and none
+runs on, 100% of sung notes within a semitone, 6 of 6 runs found as slides, the rap line spoken.
+Without separated vocals, lines are paced at about 0.47 s a syllable and stop before the next.
+
+**Slow R&B** (`SynthBand.rnb`): half-time drums at 138 and 72 BPM, trap hi-hats in sixteenths
+with thirty-second rolls, a gliding 808, electric piano and a soft fingerpicked guitar. 98-100%
+of guitar notes charted, on average 1-11 ms from the guitar (no lag), 0-3% of notes from the
+drums or 808, no notes closer than each level allows, hammer-ons only where they can be played.
+
+**In the game's own reader** (`tests/VocalsTests`, run in the converter build): a sample song
+written by the converter is loaded with YARG.Core: every vocal line, note, slide, spoken note,
+harmony part, Expert note and hammer-on is read back exactly as written, and Sing as leaves each
+singer exactly their own lines.
 
 ## Building
 

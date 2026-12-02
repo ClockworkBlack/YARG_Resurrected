@@ -156,7 +156,7 @@ at any speed. A wrong strum still makes the game's own "clunk".
 - Every build's release includes `guitar-sound-demo.wav`: the three guitar sounds and the bass,
   recorded by the automated tests.
 
-## Song Setup: speed, key, a section of the song, freestyle
+## Song Setup: speed, key, a section of the song, freestyle, who to sing as
 
 After picking a song, the instrument / difficulty screen shows a **SONG SETUP** bar at the
 bottom. Tap it to open a screen where you can change things while listening to the song:
@@ -179,9 +179,15 @@ bottom. Tap it to open a screen where you can change things while listening to t
   With freestyle on, your instrument gets no generated track (you are the guitar), and wrong
   strums do not clunk. The chart still scrolls and scores as usual; follow it or ignore it.
   Works for five-fret guitar, bass and rhythm.
+- **Sing as** (vocals). In a song with several singers, press it to go through them:
+  *everyone* (the whole part, as charted), then each singer by name. The vocals player then
+  sings only that singer's lines and the lines everyone sings; Star Power stays only where they
+  sing. Names come from songs made with YARG Converter whose lyrics say who sings
+  (`[Verse: Beyoncé]`); other songs with harmonies offer *Harmony 1/2/3* instead, sung on the
+  normal vocals track. Replays always play back the whole part.
 
 The settings belong to the song you opened the screen for. Picking a different song starts
-again from normal speed, original key and the whole song.
+again from normal speed, original key, the whole song and everyone singing.
 
 ## Error logs on the phone
 
