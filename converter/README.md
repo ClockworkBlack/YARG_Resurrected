@@ -13,7 +13,7 @@ ready-to-play song folder into `Internal storage/YARG/songs/Converted/<Artist - 
 | `song.mp3` / `.wav` / `.ogg` / `.opus` | The audio. MP3, WAV, OGG and OPUS are copied as they are (on a computer or in Colab, without any cover-art stream); FLAC and anything else is saved as WAV |
 | `album.jpg` / `.png` | Cover art, when the audio file has one embedded |
 | `lyrics.lrc` | The timed lyrics that were used, with who sings each line (handy if you convert again) |
-| `vocal_parts.txt` | Only for a song with two singers: their names, shown in the game where a player picks whose lines to sing |
+| `vocal_parts.txt` | Only for a song with two or three singers: their names, one a line, shown in the game where a player picks whose lines to sing (a group's members come from the lyrics' headers, "[Verse 2: Kelly Rowland]") |
 
 Older versions of the app wrote `notes.chart`. Converting a song again replaces it with
 `notes.mid`; songs you don't convert again keep working as they are, but have no vocals to sing.

@@ -58,6 +58,11 @@ public final class Lookup {
         public String foundTitle = "", foundArtist = "";
         /** Length of the recording the lyrics were timed to, seconds (0 if unknown). */
         public double duration;
+        /**
+         * The singers the lyrics name, when the song's credit names only one (a group's members
+         * taking turns, from headers like "[Verse 2: Kelly Rowland]"), or null.
+         */
+        public List<String> singers;
     }
 
     public static Lyrics lyrics(String title, String artist, String album, double seconds, String fileName, List<String> singers) {
@@ -71,8 +76,17 @@ public final class Lookup {
             out.foundArtist = f.artist;
             out.duration = f.duration;
             out.plain = f.plain;
+            String group = null;
+            if ((singers == null || singers.size() < 2) && f.plain != null) {
+                List<String> members = Lrc.groupSingers(artist, f.plain);
+                if (members.size() >= 2) {
+                    singers = members;
+                    group = artist;
+                }
+            }
             if (f.synced != null) {
-                String marked = singers != null && singers.size() >= 2 ? Lrc.markFromHeaders(f.synced, f.plain, singers) : null;
+                String marked = singers != null && singers.size() >= 2 ? Lrc.markFromHeaders(f.synced, f.plain, singers, group) : null;
+                if (marked != null && group != null) out.singers = singers;
                 out.timed = marked != null ? marked : f.synced;
             }
             return out.timed != null || (out.plain != null && !out.plain.trim().isEmpty()) ? out : null;

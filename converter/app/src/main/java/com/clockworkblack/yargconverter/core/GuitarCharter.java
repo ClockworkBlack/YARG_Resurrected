@@ -68,6 +68,98 @@ public final class GuitarCharter {
         return LANES[Math.max(0, Math.min(LANES.length - 1, difficulty))];
     }
     private static final int[] SUSTAIN_MIN_GAP = {384, 384, 384, 288};
+    /**
+     * Playability, by real time (so a slow song read at double tempo is not crammed): the closest
+     * two guitar notes may come on Easy..Expert, and the closest for the same fret twice (which
+     * has to be strummed again).
+     */
+    private static final double[] PLAY_GAP_SEC = {0.30, 0.20, 0.13, 0.095};
+    private static final double[] PLAY_SAME_GAP_SEC = {0.36, 0.25, 0.17, 0.14};
+    /** Longest gap a hammer-on may follow on Easy..Expert (none on Easy and Medium). */
+    private static final double[] HOPO_SEC = {0, 0, 0.15, 0.17};
+
+    /** Closest two notes may come on a level, by real time; same fret twice needs {@link #sameFretGapSeconds}. */
+    public static double minGapSeconds(int level) {
+        return PLAY_GAP_SEC[level];
+    }
+
+    public static double sameFretGapSeconds(int level) {
+        return PLAY_SAME_GAP_SEC[level];
+    }
+
+    /** Longest gap a hammer-on may follow on a level (0 where there are none). */
+    public static double hopoSeconds(int level) {
+        return HOPO_SEC[level];
+    }
+
+    /**
+     * Thins a guitar chart so every level can be played: where two notes come closer than the
+     * level allows, the one on the stronger part of the beat stays (the earlier of two alike).
+     * Not used on bass, whose quick 808 double hits are charted on purpose.
+     */
+    public static void makePlayable(Chart chart, TempoMap map) {
+        if (chart == null) return;
+        for (int d = 0; d < chart.notes.size() && d <= EXPERT; d++) {
+            List<Note> notes = chart.notes.get(d);
+            List<Note> out = new ArrayList<>(notes.size());
+            for (Note n : notes) {
+                if (out.isEmpty()) {
+                    out.add(n);
+                    continue;
+                }
+                Note prev = out.get(out.size() - 1);
+                double gap = map.tickToTime(n.tick) - map.tickToTime(prev.tick);
+                boolean same = prev.lane == n.lane && prev.lane2 == n.lane2;
+                if (gap >= (same ? PLAY_SAME_GAP_SEC[d] : PLAY_GAP_SEC[d]) - 1e-4) {
+                    out.add(n);
+                } else if (beatStrength(map, n.tick) > beatStrength(map, prev.tick)) {
+                    // The later note is on the beat and the earlier one is not: keep the later.
+                    out.set(out.size() - 1, n);
+                    // It may now sit too close to the one before.
+                    while (out.size() >= 2) {
+                        Note a = out.get(out.size() - 2), b = out.get(out.size() - 1);
+                        boolean s2 = a.lane == b.lane && a.lane2 == b.lane2;
+                        if (map.tickToTime(b.tick) - map.tickToTime(a.tick) >= (s2 ? PLAY_SAME_GAP_SEC[d] : PLAY_GAP_SEC[d]) - 1e-4) break;
+                        out.remove(out.size() - 1);
+                    }
+                }
+            }
+            // A sustain that would now run into the next note stops before it.
+            for (int i = 0; i + 1 < out.size(); i++) {
+                Note a = out.get(i);
+                long room = out.get(i + 1).tick - a.tick - TempoMap.RESOLUTION / 4;
+                if (a.sustain > 0 && a.sustain > room) {
+                    out.set(i, new Note(a.tick, a.lane, a.lane2, room >= TempoMap.RESOLUTION / 2 ? room : 0));
+                }
+            }
+            chart.notes.set(d, out);
+        }
+    }
+
+    private static int beatStrength(TempoMap map, long tick) {
+        if (map.isDownbeat(tick)) return 3;
+        if (map.isBeat(tick)) return 2;
+        return Math.floorMod(tick - map.origin(), (long) TempoMap.RESOLUTION / 2) == 0 ? 1 : 0;
+    }
+
+    /**
+     * Which notes of a level are hammer-ons. Every other note is strummed, and the chart says so
+     * for every note, so the game never guesses (its own rule makes any quick change of fret a
+     * hammer-on, which in a slow song is nearly every note). A hammer-on: Hard or Expert, a
+     * single note on a fret the note before did not use, soon after a note that is not held.
+     */
+    public static boolean[] hopos(List<Note> notes, TempoMap map, int level) {
+        boolean[] out = new boolean[notes.size()];
+        if (level < 0 || level > EXPERT || HOPO_SEC[level] <= 0) return out;
+        for (int i = 1; i < notes.size(); i++) {
+            Note a = notes.get(i - 1), b = notes.get(i);
+            if (b.lane2 >= 0 || a.sustain > 0) continue;
+            if (b.lane == a.lane || b.lane == a.lane2) continue;
+            double gap = map.tickToTime(b.tick) - map.tickToTime(a.tick);
+            out[i] = gap > 0 && gap <= HOPO_SEC[level] + 1e-4;
+        }
+        return out;
+    }
     // Expert: strength needed on a measure start, a beat, an eighth and a sixteenth. A full band
     // has something on nearly every subdivision; weak in-between sounds are left out so the chart
     // is not a constant stream.

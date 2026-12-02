@@ -264,6 +264,9 @@ public final class SongWriter {
             Set<Object> done = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
             for (GuitarCharter.Chart c : new GuitarCharter.Chart[] {r.chart, r.bassChart, r.deepChart, r.deepBassChart}) halveTicks(c, done);
         }
+        // Guitar parts playable on every level: no two notes closer than the player can strum.
+        GuitarCharter.makePlayable(r.chart, r.tempo);
+        if (r.deepChart != null && r.deepChart != r.chart) GuitarCharter.makePlayable(r.deepChart, r.tempo);
         if (lyrics != null && !lyrics.isEmpty()) {
             VocalAnalyzer.Voice voice = stems == null ? null : stems.voice;
             // Best of all: the letters of the lyrics matched to the voice by a speech model
@@ -724,6 +727,7 @@ public final class SongWriter {
         if (r.vocals.twoParts()) {
             try (Writer w = open(parts)) {
                 w.write(meta.singerName(0) + "\n" + meta.singerName(1) + "\n");
+                if (r.vocals.threeParts()) w.write(meta.singerName(2) + "\n");
             }
         } else if (parts.exists()) {
             //noinspection ResultOfMethodCallIgnored

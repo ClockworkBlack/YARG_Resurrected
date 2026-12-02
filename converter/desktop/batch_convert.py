@@ -33,6 +33,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 JAVA_ENV = dict(os.environ)
 if "UTF-8" not in (os.environ.get("LC_ALL") or os.environ.get("LC_CTYPE") or os.environ.get("LANG") or "").upper().replace("UTF8", "UTF-8"):
     JAVA_ENV["LC_ALL"] = "C.UTF-8"
+# Which version of the charts a finished song was made by. Changed when the charts change in a way
+# every song should get (a fix, not a new option): songs made before are converted again on the
+# next run, as if new, without having to tick REDO_ALL.
+CHARTS = "2026-12: strum/hammer-on marks, guitar spaced per level, lyrics end on time, three singers"
 AUDIO = (".mp3", ".wav", ".ogg", ".opus", ".flac", ".m4a", ".aac", ".wma", ".webm")
 
 
@@ -85,7 +89,8 @@ def main():
         mode = p.get("mode") or args.mode
         notes = p.get("notes") or args.notes
         given = {k: p.get(k, "") for k in ("title", "artist", "album", "year", "genre", "start", "end")}
-        return p, mode, notes, dict(given, mode=mode, notes=notes, size=os.path.getsize(os.path.join(args.songs, name)))
+        return p, mode, notes, dict(given, mode=mode, notes=notes, size=os.path.getsize(os.path.join(args.songs, name)),
+                                    charts=CHARTS)
 
     def finished(name):
         """Why a song needs converting again, or None when its last conversion is complete."""
@@ -94,6 +99,7 @@ def main():
         squash = lambda t: re.sub(r"[\s_]+", " ", t).strip().lower()
         if any(w and w in squash(name) for w in (squash(x) for x in args.redo.split(","))): return "asked to redo"
         if not before: return "new"
+        if before.get("settings", {}).get("charts") != CHARTS: return "made by an older converter"
         if before.get("settings") != settings(name)[3]: return "file or settings changed"
         row = before.get("row", {})
         if row.get("error") or not row.get("folder"): return "failed last time"

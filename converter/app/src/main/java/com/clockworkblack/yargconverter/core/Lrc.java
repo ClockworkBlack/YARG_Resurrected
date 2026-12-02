@@ -19,12 +19,12 @@ public final class Lrc {
     private Lrc() {}
 
     /** Who sings a line. */
-    public static final int UNMARKED = 0, FIRST = 1, SECOND = 2, BOTH = 3;
+    public static final int UNMARKED = 0, FIRST = 1, SECOND = 2, BOTH = 3, THIRD = 4;
 
     public static final class Line {
         public final double time;
         public final String text;
-        /** {@link #UNMARKED}, {@link #FIRST}, {@link #SECOND} or {@link #BOTH}. */
+        /** {@link #UNMARKED}, {@link #FIRST}, {@link #SECOND}, {@link #THIRD} or {@link #BOTH} (everyone). */
         public final int singer;
 
         public Line(double time, String text) {
@@ -42,7 +42,7 @@ public final class Lrc {
     private static final Pattern OFFSET = Pattern.compile("\\[offset:\\s*([+-]?\\d+)\\s*\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern WORD_STAMP = Pattern.compile("<\\d{1,3}:\\d{1,2}(?:[.:]\\d{1,3})?>");
     /** "v1:", "v2:", "vb:" (ours), and the older karaoke marks "M:", "F:", "D:" (male, female, duet). */
-    private static final Pattern MARK = Pattern.compile("^(?:([vV])\\s?([12bB]|12)|([MFD]))\\s?:\\s*");
+    private static final Pattern MARK = Pattern.compile("^(?:([vV])\\s?([123bB]|12)|([MFD]))\\s?:\\s*");
 
     /** A line that is only a label in square brackets: "[Hook]", "[Verse 2: Travis Scott]". */
     private static final Pattern SECTION = Pattern.compile("^\\[[^\\]]{1,60}\\]$");
@@ -107,13 +107,14 @@ public final class Lrc {
         String which = m.group(2) != null ? m.group(2).toLowerCase(Locale.US) : m.group(3);
         if (which.equals("1") || which.equals("M")) singer[0] = FIRST;
         else if (which.equals("2") || which.equals("F")) singer[0] = SECOND;
+        else if (which.equals("3")) singer[0] = THIRD;
         else singer[0] = BOTH;
         return words.substring(m.end()).trim();
     }
 
     /** The mark written in front of a line for a singer ("" for unmarked). */
     public static String mark(int singer) {
-        return singer == FIRST ? "v1: " : singer == SECOND ? "v2: " : singer == BOTH ? "vb: " : "";
+        return singer == FIRST ? "v1: " : singer == SECOND ? "v2: " : singer == THIRD ? "v3: " : singer == BOTH ? "vb: " : "";
     }
 
     /** Splits pasted lyrics into the lines that will be shown, dropping blanks and "[Chorus]" style headers. */
@@ -126,6 +127,15 @@ public final class Lrc {
      * ("[Verse 2: Travis Scott]", as lyric sites write them) marks the lines under it as theirs.
      */
     public static List<String> plainLines(String text, List<String> artists) {
+        return plainLines(text, artists, null);
+    }
+
+    /**
+     * As above, for a group whose members take the lines ({@code group} is the group's own name,
+     * as the song is credited): a header naming the group ("[Chorus: Destiny's Child]") is
+     * everyone's.
+     */
+    public static List<String> plainLines(String text, List<String> artists, String group) {
         List<String> out = new ArrayList<>();
         if (text == null) return out;
         int current = UNMARKED;
@@ -133,7 +143,7 @@ public final class Lrc {
             String s = raw.replaceAll("\\s+", " ").trim();
             if (s.isEmpty()) continue;
             if (s.matches("^[\\[(].*[\\])]$") && s.length() < 80 && (s.length() < 40 || s.indexOf(':') > 0)) {
-                if (artists != null && s.startsWith("[")) current = singerNamed(s, artists);
+                if (artists != null && s.startsWith("[")) current = singerNamed(s, artists, group);
                 continue;
             }
             int[] own = new int[1];
@@ -145,15 +155,30 @@ public final class Lrc {
         return out;
     }
 
-    /** Which of the two artists a section header names: one, the other, both, or neither. */
+    /** Which of the (up to three) artists a section header names: one of them, several (everyone), or none. */
     static int singerNamed(String header, List<String> artists) {
+        return singerNamed(header, artists, null);
+    }
+
+    static int singerNamed(String header, List<String> artists, String group) {
         String h = header.toLowerCase(Locale.US);
         int colon = h.indexOf(':');
         if (colon < 0) return UNMARKED;
         h = h.substring(colon + 1);
-        boolean first = artists.size() > 0 && names(h, artists.get(0));
-        boolean second = artists.size() > 1 && names(h, artists.get(1));
-        return first && second ? BOTH : first ? FIRST : second ? SECOND : UNMARKED;
+        int[] parts = {FIRST, SECOND, THIRD};
+        int named = 0, which = UNMARKED;
+        for (int i = 0; i < Math.min(3, artists.size()); i++) {
+            if (names(h, artists.get(i))) {
+                named++;
+                which = parts[i];
+            }
+        }
+        if (named >= 2) return BOTH;
+        if (named == 1) return which;
+        // "[Chorus: All]", "[Hook: Destiny's Child]": the whole group together
+        if (h.matches(".*\\b(all|everyone|everybody|both|together|unison)\\b.*")) return BOTH;
+        if (group != null && names(h, group)) return BOTH;
+        return UNMARKED;
     }
 
     private static boolean names(String haystack, String artist) {
@@ -225,6 +250,29 @@ public final class Lrc {
     }
 
     /**
+     * The singers of a group's song, from the lyrics' own section headers: a song credited to
+     * Destiny's Child alone is sung in turn by Beyoncé, Kelly Rowland and the others, and lyric
+     * sites write "[Verse 1: Beyoncé]", "[Verse 2: Kelly Rowland]". Up to three parts: the first
+     * two members named, then everyone else named together. Names that are the group itself are
+     * left out. Fewer than two members named gives an empty list.
+     */
+    public static List<String> groupSingers(String group, String plainLyrics) {
+        List<String> out = new ArrayList<>();
+        StringBuilder rest = new StringBuilder();
+        String g = group == null ? "" : group.toLowerCase(Locale.US).trim();
+        for (String name : headerSingers(plainLyrics)) {
+            String n = name.toLowerCase(Locale.US);
+            if (!g.isEmpty() && (n.equals(g) || n.contains(g) || g.contains(n))) continue;
+            if (n.matches("(all|everyone|everybody|both|together|unison|\\W+)")) continue;
+            if (out.size() < 2) out.add(name);
+            else rest.append(rest.length() > 0 ? " & " : "").append(name);
+        }
+        if (rest.length() > 0) out.add(rest.toString());
+        if (out.size() < 2) out.clear();
+        return out;
+    }
+
+    /**
      * The two singers of a song from everything that names them: how the artist is written (the
      * file's tags, the lyric service's entry, the encyclopedia's credit) and, failing that, the
      * names in the lyrics' own section headers. The first of {@code artistSpellings} that names
@@ -267,8 +315,13 @@ public final class Lrc {
      *         lines could be matched to trust it)
      */
     public static String markFromHeaders(String synced, String plain, List<String> artists) {
+        return markFromHeaders(synced, plain, artists, null);
+    }
+
+    /** As above, for a group's song: a header naming {@code group} is everyone's. */
+    public static String markFromHeaders(String synced, String plain, List<String> artists, String group) {
         if (synced == null || plain == null || artists == null || artists.size() < 2) return null;
-        List<String> marked = plainLines(plain, artists);
+        List<String> marked = plainLines(plain, artists, group);
         List<String> keys = new ArrayList<>();
         List<Integer> who = new ArrayList<>();
         boolean any = false;
@@ -304,7 +357,7 @@ public final class Lrc {
             matched++;
             int singer = who.get(found);
             if (singer == FIRST) firsts++;
-            if (singer == SECOND) seconds++;
+            if (singer == SECOND || singer == THIRD) seconds++;
             out.add(new Line(l.time, l.text, singer));
         }
         // Only worth using when the two texts really are the same song, and both singers appear

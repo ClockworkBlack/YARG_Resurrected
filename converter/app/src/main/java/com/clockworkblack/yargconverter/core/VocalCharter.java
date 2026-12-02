@@ -16,7 +16,7 @@ public final class VocalCharter {
     private VocalCharter() {}
 
     /** Which singer a phrase belongs to. */
-    public static final int PART_FIRST = 0, PART_SECOND = 1, PART_BOTH = 2;
+    public static final int PART_FIRST = 0, PART_SECOND = 1, PART_BOTH = 2, PART_THIRD = 3;
     /** Lowest and highest notes the game's vocal charts can hold. */
     public static final int MIN_PITCH = 36, MAX_PITCH = 84;
     /** Note written for spoken words (the game ignores it; it only has to be in range). */
@@ -27,6 +27,12 @@ public final class VocalCharter {
     static final double RUN_WORD_SEC = 0.3;
     /** Lyric lines longer than this are cut into phrases of about equal length. */
     static final int MAX_WORDS = 9;
+    /** A line ends at most this long per syllable (a held, sung syllable), plus a breath, after it starts. */
+    static final double HELD_SYLLABLE_SEC = 0.9;
+    /** No line is cut shorter than this by {@link #HELD_SYLLABLE_SEC}. */
+    static final double LINE_MIN_SEC = 4.0;
+    /** Words sung over less than this per syllable are too quick to be the line: rap tops out near 0.1 s. */
+    static final double FASTEST_SYLLABLE_SEC = 0.075;
 
     /** One word to sing, or a held word moving on to another note. */
     public static final class Note {
@@ -66,12 +72,17 @@ public final class VocalCharter {
         public int lines, sungLines, spokenLines, words;
         /** What most of the song's clear-cut lines are: a borderline line goes the same way. */
         public boolean mostlySung;
-        /** Lines given to the first singer, the second, and both. */
-        public final int[] partLines = new int[3];
+        /** Lines given to the first singer, the second, everyone, and the third (indexed by PART_). */
+        public final int[] partLines = new int[4];
 
-        /** Whether the song has lines for two different singers. */
+        /** Whether the song has lines for two (or three) different singers. */
         public boolean twoParts() {
-            return partLines[PART_SECOND] > 0 && partLines[PART_FIRST] + partLines[PART_BOTH] > 0;
+            return partLines[PART_SECOND] > 0 && partLines[PART_FIRST] + partLines[PART_BOTH] + partLines[PART_THIRD] > 0;
+        }
+
+        /** Whether the song has lines for a third singer as well (a group taking turns). */
+        public boolean threeParts() {
+            return twoParts() && partLines[PART_THIRD] > 0;
         }
 
         /** Gives every phrase of a line to a singer; {@code partOfLine} is indexed like the lyric lines. */
@@ -130,7 +141,12 @@ public final class VocalCharter {
             double start = line.time;
             if (start >= duration - 0.2) break;
             double next = i + 1 < lines.size() ? lines.get(i + 1).time : duration;
-            double limit = Math.max(Math.min(next, duration) - 0.06, start + 0.2);
+            int syllablesHere = 0;
+            for (String w : words) syllablesHere += syllables(w);
+            // The last line (or one before a long break) has nothing after it to stop it: it would
+            // run on through the outro, so it ends a generous held-note's length after its words
+            double longest = start + Math.max(LINE_MIN_SEC, syllablesHere * HELD_SYLLABLE_SEC + 1.5);
+            double limit = Math.max(Math.min(Math.min(next, duration) - 0.06, longest), start + 0.2);
 
             int n = words.size();
             double[] wordStart = new double[n];
@@ -144,7 +160,11 @@ public final class VocalCharter {
                     wordStart[k] = voice.timeOf(frameStart[k]);
                     wordEnd[k] = voice.timeOf(frameEnd[k]);
                 }
-            } else {
+                // Words crammed faster than anyone sings mean the voice found was a short ad-lib or
+                // a backing hit, not this line: spread the words at a speaking pace instead
+                if ((wordEnd[n - 1] - wordStart[0]) / Math.max(1, syllablesHere) < FASTEST_SYLLABLE_SEC) heard = false;
+            }
+            if (!heard) {
                 timeByPace(start, limit, words, wordStart, wordEnd, pace);
                 if (onsets != null) snapToOnsets(onsets, wordStart, wordEnd, limit);
             }
@@ -191,7 +211,8 @@ public final class VocalCharter {
             // Long lines are shown a few words at a time.
             int chunks = (n + MAX_WORDS - 1) / MAX_WORDS;
             int perChunk = (n + chunks - 1) / chunks;
-            int partOfLine = line.singer == Lrc.SECOND ? PART_SECOND : line.singer == Lrc.BOTH ? PART_BOTH : PART_FIRST;
+            int partOfLine = line.singer == Lrc.SECOND ? PART_SECOND : line.singer == Lrc.THIRD ? PART_THIRD
+                    : line.singer == Lrc.BOTH ? PART_BOTH : PART_FIRST;
             int at = 0;
             int wordsTaken = 0;
             double lineEnd = notes.get(notes.size() - 1).end;
@@ -232,6 +253,12 @@ public final class VocalCharter {
             previousEnd = lineEnd;
         }
         chart.heard = anyHeard;
+        // A third singer with no second: they are the second
+        if (chart.partLines[PART_THIRD] > 0 && chart.partLines[PART_SECOND] == 0) {
+            for (Phrase p : chart.phrases) if (p.part == PART_THIRD) p.part = PART_SECOND;
+            chart.partLines[PART_SECOND] = chart.partLines[PART_THIRD];
+            chart.partLines[PART_THIRD] = 0;
+        }
         // Star power on a phrase every so often, as in the band games.
         for (int p = 4; p < chart.phrases.size(); p += 6) chart.phrases.get(p).starPower = true;
         return chart;

@@ -348,6 +348,25 @@ final class RnbTest {
         check(Lrc.markFromHeaders(synced, "[Verse 1]\nFirst line of mine\n[Chorus]\nSing it all together", names) == null, "plain lyrics that name nobody change nothing");
         check(Lrc.markFromHeaders(synced, "[Verse 1: Lead One]\nCompletely other words\n[Verse 2: Guest Two]\nNothing alike at all", names) == null, "lyrics of a different song are not trusted");
         check(Lrc.markFromHeaders(synced, plain, names.subList(0, 1)) == null, "one artist: nothing to split");
+
+        // A group credited alone whose members take the verses (as on "Say My Name")
+        String groupPlain = "[Intro: The Group]\nSay it now\n\n[Verse 1: Bee Singer]\nFirst verse line\n\n"
+                + "[Verse 2: Kay Singer]\nSecond verse line\n\n[Bridge: Elle Singer & Tee Singer]\nBridge line here\n\n[Chorus: All]\nEverybody sings\n";
+        String groupSynced = "[00:01.00]Say it now\n[00:05.00]First verse line\n[00:09.00]Second verse line\n[00:13.00]Bridge line here\n[00:17.00]Everybody sings\n";
+        List<String> members = Lrc.groupSingers("The Group", groupPlain);
+        check(members.size() == 3 && members.get(0).equals("Bee Singer") && members.get(1).equals("Kay Singer") && members.get(2).equals("Elle Singer & Tee Singer"),
+                "a group's members are read from the headers, up to three parts: " + members);
+        check(Lrc.groupSingers("The Group", "[Verse 1: The Group]\nwords\n[Chorus: All]\nwords").isEmpty(), "headers naming only the group name no members");
+        String groupMarked = Lrc.markFromHeaders(groupSynced, groupPlain, members, "The Group");
+        check(groupMarked != null, "a group's timed lyrics get marks");
+        if (groupMarked != null) {
+            List<Lrc.Line> lines = Lrc.parse(groupMarked);
+            int[] want = {Lrc.BOTH, Lrc.FIRST, Lrc.SECOND, Lrc.THIRD, Lrc.BOTH};
+            boolean right = lines.size() == want.length;
+            for (int i = 0; right && i < want.length; i++) if (lines.get(i).singer != want[i]) right = false;
+            check(right, "the group's name and \"All\" are everyone, each member their own part:\n" + groupMarked);
+            check(Lrc.parse(groupMarked).get(3).singer == Lrc.THIRD && groupMarked.contains("v3: Bridge"), "the third part is written as v3");
+        }
     }
 
     /** Tidying titles and artists so a lookup finds the song, and telling the right result from a namesake. */

@@ -346,6 +346,12 @@ public final class ConvertSong {
             }
             if (found == null) found = com.clockworkblack.yargconverter.Lookup.lyrics(
                     meta.title, meta.artist, meta.album, features.duration, audio.getName(), java.util.Arrays.asList(meta.singers));
+            if (found != null && found.singers != null) {
+                // A group: its members, as the lyrics name them, take the lines in turn
+                meta.singers = found.singers.toArray(new String[0]);
+                if (stems != null) stems.singerNames = meta.singers;
+                log("Singers named in the lyrics: " + String.join(", ", meta.singers));
+            }
             if (found != null && found.timed != null) {
                 foundText = found.timed;
                 lyricsSource = found.source + " (timed)";
@@ -468,9 +474,10 @@ public final class ConvertSong {
             if (r.lyricTimingNote != null) sb.append(r.lyricTimingNote).append('\n');
             if (r.repeatNotes != null) for (String note : r.repeatNotes) sb.append("  ").append(note).append('\n');
             if (v.twoParts()) {
-                sb.append(String.format(Locale.US, "Singers: %s %d lines, %s %d lines, both %d%s\n", meta.singerName(0), v.partLines[VocalCharter.PART_FIRST],
-                        meta.singerName(1), v.partLines[VocalCharter.PART_SECOND], v.partLines[VocalCharter.PART_BOTH],
-                        r.singerGuess != null ? " (guessed from their voices)" : ""));
+                sb.append(String.format(Locale.US, "Singers: %s %d lines, %s %d lines, %sall %d%s\n", meta.singerName(0), v.partLines[VocalCharter.PART_FIRST],
+                        meta.singerName(1), v.partLines[VocalCharter.PART_SECOND],
+                        v.threeParts() ? meta.singerName(2) + " " + v.partLines[VocalCharter.PART_THIRD] + " lines, " : "",
+                        v.partLines[VocalCharter.PART_BOTH], r.singerGuess != null ? " (guessed from their voices)" : ""));
             }
         } else {
             sb.append("Vocals: none (no timed lyrics)\n");

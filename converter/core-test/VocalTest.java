@@ -475,6 +475,29 @@ final class VocalTest {
         SongWriter.Result solo = SongWriter.analyze(StemTest.analyze(band.audio, band.sampleRate), lyricFile(song, false), null, stems);
         check(!solo.vocals.twoParts(), "unmarked lyrics are one singer");
         for (String p : MidiCheck.verify(MidiSong.build(solo), solo)) check(false, "one singer notes.mid: " + p);
+        // A group taking turns (Destiny's Child): three parts, and lines for everyone
+        List<Lrc.Line> marked = lyricFile(song, true);
+        StringBuilder three = new StringBuilder();
+        int[] turns = {Lrc.FIRST, Lrc.SECOND, Lrc.THIRD};
+        for (int i = 0; i < marked.size(); i++) {
+            Lrc.Line l = marked.get(i);
+            int who = i == marked.size() - 1 ? Lrc.BOTH : turns[i % 3];
+            three.append(Lrc.stamp(l.time)).append(l.text.isEmpty() ? "" : Lrc.mark(who)).append(l.text).append('\n');
+        }
+        SongWriter.Result group = SongWriter.analyze(StemTest.analyze(band.audio, band.sampleRate), Lrc.parse(three.toString()), null, stems);
+        check(group.vocals.threeParts(), "three singers found in the v1/v2/v3 marks");
+        byte[] groupMidi = MidiSong.build(group);
+        for (String p : MidiCheck.verify(groupMidi, group)) check(false, "three singers notes.mid: " + p);
+        check(new String(groupMidi, "ISO-8859-1").contains("HARM3"), "HARM3 written");
+        File groupDir = Files.createTempDirectory("group").toFile();
+        SongMeta gm = new SongMeta();
+        gm.title = "Say It";
+        gm.artist = "The Group";
+        gm.singers = new String[] {"Bey", "Kel", "LeT & LaT"};
+        SongWriter.writeFolder(groupDir, gm, group, "song.ogg");
+        List<String> names = Files.readAllLines(new File(groupDir, SongWriter.PARTS_FILE).toPath());
+        check(names.size() == 3 && names.get(2).equals("LeT & LaT"), "three names in " + SongWriter.PARTS_FILE + " " + names);
+
         SongWriter.Result none = SongWriter.analyze(StemTest.analyze(band.audio, band.sampleRate), null, null, null);
         check(none.vocals.phrases.isEmpty() && none.vocalTier == -1, "no lyrics, no vocals");
         for (String p : MidiCheck.verify(MidiSong.build(none), none)) check(false, "no-lyrics notes.mid: " + p);

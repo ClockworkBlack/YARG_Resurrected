@@ -25,6 +25,7 @@ import java.util.List;
  *                Resurrected's Deep Music Mode modifier plays in place of guitar and bass
  *   PART VOCALS  every line: note 105 spans a phrase, a lyric sits on each sung note
  *   HARM1/HARM2  the first and second singer's lines, when the song has two
+ *   HARM3        a third singer's lines, when a group's members take turns
  */
 public final class MidiSong {
     private MidiSong() {}
@@ -32,6 +33,8 @@ public final class MidiSong {
     /** Lowest note of each guitar difficulty; the five frets follow upwards from it. */
     static final int[] DIFFICULTY_BASE = {60, 72, 84, 96};
     static final int PHRASE_NOTE = 105;
+    /** Added to a difficulty's first note: a note that is a hammer-on, or strummed, whatever the game would guess. */
+    static final int FORCE_HOPO = 5, FORCE_STRUM = 6;
     static final int STAR_POWER_NOTE = 116;
     /** Length written for a note that is not held. Anything under a third of a beat is not a sustain. */
     static final long SHORT_NOTE = TempoMap.RESOLUTION / 8;
@@ -140,10 +143,10 @@ public final class MidiSong {
         List<Track> tracks = new ArrayList<>();
         tracks.add(tempo(r.tempo));
         tracks.add(events(r));
-        tracks.add(instrument("PART GUITAR", r.chart));
-        if (r.bassChart != null) tracks.add(instrument("PART BASS", r.bassChart));
-        if (r.deepChart != null) tracks.add(instrument("PART GUITAR COOP", r.deepChart));
-        if (r.deepBassChart != null) tracks.add(instrument("PART RHYTHM", r.deepBassChart));
+        tracks.add(instrument("PART GUITAR", r.chart, r.tempo));
+        if (r.bassChart != null) tracks.add(instrument("PART BASS", r.bassChart, r.tempo));
+        if (r.deepChart != null) tracks.add(instrument("PART GUITAR COOP", r.deepChart, r.tempo));
+        if (r.deepBassChart != null) tracks.add(instrument("PART RHYTHM", r.deepBassChart, r.tempo));
         VocalCharter.Chart v = r.vocals;
         if (v != null && !v.phrases.isEmpty()) {
             tracks.add(vocals("PART VOCALS", v, -1, true));
@@ -152,6 +155,7 @@ public final class MidiSong {
                 // second part's scoring phrases from there.
                 tracks.add(vocals("HARM1", v, VocalCharter.PART_FIRST, true));
                 tracks.add(vocals("HARM2", v, VocalCharter.PART_SECOND, false));
+                if (v.threeParts()) tracks.add(vocals("HARM3", v, VocalCharter.PART_THIRD, false));
             }
         }
 
@@ -202,16 +206,20 @@ public final class MidiSong {
         return t;
     }
 
-    private static Track instrument(String name, GuitarCharter.Chart chart) {
+    private static Track instrument(String name, GuitarCharter.Chart chart, TempoMap map) {
         Track t = new Track(name);
         for (int d = GuitarCharter.EASY; d <= GuitarCharter.EXPERT; d++) {
             List<GuitarCharter.Note> notes = chart.notes.get(d);
+            boolean[] hopo = GuitarCharter.hopos(notes, map, d);
             for (int i = 0; i < notes.size(); i++) {
                 GuitarCharter.Note n = notes.get(i);
                 long length = n.sustain > 0 ? n.sustain : SHORT_NOTE;
                 if (i + 1 < notes.size()) length = Math.min(length, notes.get(i + 1).tick - n.tick);
                 t.note(DIFFICULTY_BASE[d] + n.lane, n.tick, length, false);
                 if (n.lane2 >= 0) t.note(DIFFICULTY_BASE[d] + n.lane2, n.tick, length, false);
+                // Every note says whether it is a hammer-on (base + 5) or strummed (base + 6),
+                // so the game does not decide by its own rule
+                t.note(DIFFICULTY_BASE[d] + (hopo[i] ? FORCE_HOPO : FORCE_STRUM), n.tick, length, false);
             }
         }
         List<GuitarCharter.Note> expert = chart.notes.get(GuitarCharter.EXPERT);
@@ -243,7 +251,7 @@ public final class MidiSong {
             boolean mine = which < 0 || p.part == which || p.part == VocalCharter.PART_BOTH;
             if (!mine && !markAll) continue;
             t.note(PHRASE_NOTE, p.tick, p.length, true);
-            if (p.starPower && which != VocalCharter.PART_SECOND) t.note(STAR_POWER_NOTE, p.tick, p.length, true);
+            if (p.starPower && (which < 0 || which == VocalCharter.PART_FIRST)) t.note(STAR_POWER_NOTE, p.tick, p.length, true);
             if (!mine) continue;
             for (VocalCharter.Note n : p.notes) {
                 // "+" joins a held word on to a new note; "#" marks a spoken word.

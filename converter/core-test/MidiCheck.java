@@ -305,6 +305,8 @@ final class MidiCheck {
     }
 
     /** Checks a guitar or bass track note for note, applying the game's "short notes are not held" rule. */
+    private TempoMap tempoMap;
+
     private void compareInstrument(String name, GuitarCharter.Chart chart) {
         Track t = track(name);
         if (t == null) {
@@ -338,11 +340,32 @@ final class MidiCheck {
                 }
             }
             if (count != want) fail(name + " level " + d + ": " + count + " notes read back, " + want + " written");
+            // Every note carries exactly one marker, strum or hammer-on, so the game never guesses
+            Map<Long, Integer> markers = new HashMap<>();
+            for (Note n : all) {
+                if (n.pitch == base + 5 || n.pitch == base + 6) markers.merge(n.tick, 1, Integer::sum);
+            }
+            boolean[] hopo = tempoMap == null ? null : GuitarCharter.hopos(chart.notes.get(d), tempoMap, d);
+            for (int i = 0; i < chart.notes.get(d).size(); i++) {
+                GuitarCharter.Note n = chart.notes.get(d).get(i);
+                Integer m = markers.remove(n.tick);
+                if (m == null || m != 1) {
+                    fail(name + " level " + d + ": note at tick " + n.tick + " has " + (m == null ? 0 : m) + " strum/hammer-on markers");
+                    continue;
+                }
+                if (hopo != null) {
+                    int want5 = hopo[i] ? base + 5 : base + 6;
+                    boolean found = false;
+                    for (Note g : all) if (g.tick == n.tick && g.pitch == want5) found = true;
+                    if (!found) fail(name + " level " + d + ": tick " + n.tick + " should be " + (hopo[i] ? "a hammer-on" : "a strum"));
+                }
+            }
+            if (!markers.isEmpty()) fail(name + " level " + d + ": " + markers.size() + " markers with no note");
         }
         int phrases = 0;
         for (Note n : all) {
             if (n.pitch == 116) phrases++;
-            boolean known = n.pitch == 116 || (n.pitch >= 60 && n.pitch <= 100 && (n.pitch - 60) % 12 <= 4);
+            boolean known = n.pitch == 116 || (n.pitch >= 60 && n.pitch <= 102 && (n.pitch - 60) % 12 <= 6);
             if (!known) fail(name + ": stray note " + n.pitch);
         }
         if (phrases > chart.starPower.size()) fail(name + ": more star power phrases than charted");
@@ -379,6 +402,7 @@ final class MidiCheck {
             if (sections < 1) m.fail("no practice sections");
         }
 
+        m.tempoMap = r.tempo;
         m.compareInstrument("PART GUITAR", r.chart);
         if (r.bassChart != null) m.compareInstrument("PART BASS", r.bassChart);
         else if (m.track("PART BASS") != null) m.fail("bass track written without a bass chart");
@@ -402,6 +426,16 @@ final class MidiCheck {
                     if (!m.scannerFindsVocals(h2, false)) m.fail("the game's song scan would not find the second singer's part");
                     m.compareVocals("HARM1", m.vocalPhrases(h1, h1), v, VocalCharter.PART_FIRST);
                     m.compareVocals("HARM2", m.vocalPhrases(h2, h1), v, VocalCharter.PART_SECOND);
+                    Track h3 = m.track("HARM3");
+                    if (v.threeParts()) {
+                        if (h3 == null) m.fail("three singers but no HARM3 track");
+                        else {
+                            if (!m.scannerFindsVocals(h3, false)) m.fail("the game's song scan would not find the third singer's part");
+                            m.compareVocals("HARM3", m.vocalPhrases(h3, h1), v, VocalCharter.PART_THIRD);
+                        }
+                    } else if (h3 != null) {
+                        m.fail("HARM3 written for a song with two singers");
+                    }
                 }
             } else if (h1 != null || h2 != null) {
                 m.fail("harmony tracks written for a song with one singer");
