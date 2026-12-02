@@ -1,10 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Loads a song made by YARG Converter with the game's own chart reader (YARG.Core) and checks
-    the vocals, harmonies, lyrics, guitar note types and Song Setup's "Sing as" filter.
-    Run: dotnet run -c Release -p:YargCore=(path to YARG.Core.csproj), then the song folder after a double dash.
+    Tests for singing: the pitch detector, the microphone timing, and the vocals scoring engine
+    (including Vocals Challenge Mode), run against a synthetic singer.
+
+    They compile the game's own files, so they need the game's source with this repo's patches
+    applied (the Android workflow does that; see .github/workflows/android.yml):
+      dotnet run -c Release -p:YargProjectDir=/path/to/patched/YARG-DROID
   -->
+
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
@@ -13,14 +17,25 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>VocalsTests</RootNamespace>
-    <YargCore Condition="'$(YargCore)' == ''">../../../yarg/YARG.Core/YARG.Core/YARG.Core.csproj</YargCore>
+    <YargProjectDir Condition="'$(YargProjectDir)' == ''">../../project</YargProjectDir>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="$(YargCore)" />
-    <Compile Include="../../overlay/Assets/Script/Gameplay/VocalistParts.cs" Link="VocalistParts.cs" />
-    <!-- Compiled too, so Song Setup's state (no Unity in it) is type-checked against YARG.Core. -->
-    <Compile Include="../../overlay/Assets/Script/Menu/SongSetup/SongSetupState.cs" Link="SongSetupState.cs" />
+    <!-- New code from this repo -->
+    <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceAnalyzer.cs" Link="Game/VoiceAnalyzer.cs" />
+    <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceInput.cs" Link="Game/VoiceInput.cs" />
+    <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceMic.cs" Link="Game/VoiceMic.cs" />
+
+    <!-- YARG's original pitch tracker, to compare against -->
+    <Compile Include="$(YargProjectDir)/Assets/Script/Audio/PitchDetection/PitchTracker.cs" Link="Game/PitchTracker.cs" />
+    <Compile Include="$(YargProjectDir)/Assets/Script/Audio/PitchDetection/PitchProcessor.cs" Link="Game/PitchProcessor.cs" />
+    <Compile Include="$(YargProjectDir)/Assets/Script/Audio/PitchDetection/IIRFilter.cs" Link="Game/IIRFilter.cs" />
+    <Compile Include="$(YargProjectDir)/Assets/Script/Audio/PitchDetection/CircularBuffer.cs" Link="Game/CircularBuffer.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The scoring engine (YARG.Core with patches-core applied) -->
+    <ProjectReference Include="$(YargProjectDir)/YARG.Core/YARG.Core/YARG.Core.csproj" />
   </ItemGroup>
 
 </Project>

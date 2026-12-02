@@ -3,70 +3,56 @@ package com.clockworkblack.yargconverter.core;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Reads and writes timed lyrics in the common .lrc format ("[01:23.45]words").
  *
- * Besides plain .lrc it understands:
- *  - word time stamps ("[00:12.00]<00:12.00>Say <00:12.40>my <00:12.90>name"), used as they are;
- *  - who sings what, for songs with several singers or a rapper. Either a header line before
- *    their lines, the way lyrics sites write it ("[Verse 1: Beyonce]", "[Chorus: Kelly &amp; Michelle]",
- *    "[Bridge: All]"), or a name at the start of a line ("Kelly: Say my name").
- *    Lines nobody is named for are sung by everyone.
+ * A line can also say who sings it, for songs with two artists: "[01:23.45]v1: words" is the
+ * first artist, "v2:" the second and "vb:" both together. Lines without a mark belong to the
+ * first artist.
  */
 public final class Lrc {
     private Lrc() {}
 
+    /** Who sings a line. */
+    public static final int UNMARKED = 0, FIRST = 1, SECOND = 2, BOTH = 3;
+
     public static final class Line {
         public final double time;
         public final String text;
-        /** Who sings this line; empty means everyone. */
-        public final List<String> singers;
-        /** Start time of each word of {@link #text} (split on spaces), NaN where the file gave none; null when it gave none at all. */
-        public final double[] wordTimes;
+        /** {@link #UNMARKED}, {@link #FIRST}, {@link #SECOND} or {@link #BOTH}. */
+        public final int singer;
 
         public Line(double time, String text) {
-            this(time, text, new ArrayList<String>(), null);
+            this(time, text, UNMARKED);
         }
 
-        public Line(double time, String text, List<String> singers, double[] wordTimes) {
+        public Line(double time, String text, int singer) {
             this.time = time;
             this.text = text;
-            this.singers = singers;
-            this.wordTimes = wordTimes;
+            this.singer = singer;
         }
     }
 
     private static final Pattern STAMP = Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]");
     private static final Pattern OFFSET = Pattern.compile("\\[offset:\\s*([+-]?\\d+)\\s*\\]", Pattern.CASE_INSENSITIVE);
-    private static final Pattern WORD_STAMP = Pattern.compile("<(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?>");
-    /** .lrc information tags such as [ar:Artist] or [length:03:12], which are not lyrics. */
-    private static final Pattern TAG = Pattern.compile("^\\[(ar|ti|al|au|by|re|ve|la|id|length|offset|tool|#)\\s*:.*\\]$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern BRACKETED = Pattern.compile("^\\[([^\\[\\]]{1,80})\\]$");
-    private static final Pattern PREFIX = Pattern.compile("^([\\p{Lu}][\\p{L}\\p{M}.'’\\- ]{0,28}?)\\s*:\\s+(\\S.*)$");
-    private static final Pattern SECTION = Pattern.compile(
-            "^(intro|outro|verse|chorus|pre[- ]?chorus|post[- ]?chorus|hook|pre[- ]?hook|refrain|bridge|interlude|breakdown|"
-                    + "instrumental|part|skit|spoken|rap|ad[- ]?libs?|break|drop|coda|vamp|solo|tag)\\b.*", Pattern.CASE_INSENSITIVE);
-    private static final Pattern GROUP = Pattern.compile(
-            "^(all|both|everyone|everybody|group|together|tutti|unison|full group|the group|band|ensemble)$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern NAME_SPLIT = Pattern.compile("\\s*(?:,|&|\\+|/|;|\\band\\b|\\bwith\\b|\\bx\\b|\\bfeat\\.?|\\bft\\.?)\\s*", Pattern.CASE_INSENSITIVE);
+    private static final Pattern WORD_STAMP = Pattern.compile("<\\d{1,3}:\\d{1,2}(?:[.:]\\d{1,3})?>");
+    /** "v1:", "v2:", "vb:" (ours), and the older karaoke marks "M:", "F:", "D:" (male, female, duet). */
+    private static final Pattern MARK = Pattern.compile("^(?:([vV])\\s?([12bB]|12)|([MFD]))\\s?:\\s*");
+
+    /** A line that is only a label in square brackets: "[Hook]", "[Verse 2: Travis Scott]". */
+    private static final Pattern SECTION = Pattern.compile("^\\[[^\\]]{1,60}\\]$");
 
     /** True when the text carries at least one "[mm:ss]" time stamp. */
     public static boolean hasTimestamps(String text) {
         return text != null && STAMP.matcher(text).find();
     }
 
-    /**
-     * Parses .lrc text. Lines without a time stamp are skipped (headers naming the singers are
-     * remembered); blank timed lines are kept as gaps.
-     */
+    /** Parses .lrc text. Lines without a time stamp are skipped; blank timed lines are kept as gaps. */
     public static List<Line> parse(String text) {
         List<Line> out = new ArrayList<>();
         if (text == null) return out;
@@ -80,67 +66,28 @@ public final class Lrc {
                 offset = 0;
             }
         }
-        String[] raw = text.split("\\r?\\n");
-        Names names = new Names(raw);
-        List<String> current = new ArrayList<>();
-        for (String r : raw) {
-            Matcher m = STAMP.matcher(r);
+        for (String raw : text.split("\\r?\\n")) {
+            Matcher m = STAMP.matcher(raw);
             List<Double> times = new ArrayList<>();
             int end = 0;
             while (m.find() && m.start() == end) {
-                times.add(seconds(m.group(1), m.group(2), m.group(3)));
+                double t = Integer.parseInt(m.group(1)) * 60.0 + Integer.parseInt(m.group(2));
+                String frac = m.group(3);
+                if (frac != null) t += Integer.parseInt(frac) / Math.pow(10, frac.length());
+                times.add(t);
                 end = m.end();
             }
-            String rest = r.substring(end).trim();
-            if (TAG.matcher(rest).matches()) continue;
-            List<String> header = names.header(rest);
-            if (header != null) {
-                current = header;
-                continue;
-            }
             if (times.isEmpty()) continue;
-
-            // Word stamps: "<mm:ss.xx>" before a word says when it starts.
-            List<String> words = new ArrayList<>();
-            List<Double> wordAt = new ArrayList<>();
-            boolean anyWordTime = false;
-            Matcher wm = WORD_STAMP.matcher(rest);
-            int at = 0;
-            double pending = Double.NaN;
-            while (true) {
-                boolean found = wm.find();
-                String chunk = rest.substring(at, found ? wm.start() : rest.length());
-                for (String w : chunk.trim().split("\\s+")) {
-                    if (w.isEmpty()) continue;
-                    words.add(w);
-                    wordAt.add(pending);
-                    pending = Double.NaN;
-                }
-                if (!found) break;
-                pending = seconds(wm.group(1), wm.group(2), wm.group(3)) + offset;
-                anyWordTime = true;
-                at = wm.end();
-            }
-            String line = join(words);
-            List<String> singers = current;
-            String[] named = names.prefix(line);
-            if (named != null) {
-                singers = names.split(named[0]);
-                line = named[1];
-                // The name was the first "word"; drop its time slot.
-                int drop = named[0].trim().split("\\s+").length;
-                for (int k = 0; k < drop && !words.isEmpty(); k++) {
-                    words.remove(0);
-                    double t = wordAt.remove(0);
-                    if (!wordAt.isEmpty() && Double.isNaN(wordAt.get(0))) wordAt.set(0, t);
-                }
-            }
-            double[] wt = null;
-            if (anyWordTime && words.size() == line.split("\\s+").length) {
-                wt = new double[wordAt.size()];
-                for (int k = 0; k < wt.length; k++) wt[k] = wordAt.get(k) == null ? Double.NaN : Math.max(0, wordAt.get(k));
-            }
-            for (double t : times) out.add(new Line(Math.max(0, t + offset), line, singers, wt));
+            String words = WORD_STAMP.matcher(raw.substring(end)).replaceAll(" ").replaceAll("\\s+", " ").trim();
+            // A section label with a time ("[01:02.55][Verse 1]", as NetEase writes them) is not
+            // sung: it marks a gap, so the words would otherwise show "Verse 1" as a lyric
+            if (SECTION.matcher(words).matches()) words = "";
+            // Letters written as a base plus a separate accent, and Korean written as loose
+            // parts, are put together: the game draws each character on its own
+            words = java.text.Normalizer.normalize(words, java.text.Normalizer.Form.NFC);
+            int[] singer = new int[1];
+            words = stripMark(words, singer);
+            for (double t : times) out.add(new Line(Math.max(0, t + offset), words, singer[0]));
         }
         Collections.sort(out, new Comparator<Line>() {
             @Override
@@ -151,218 +98,329 @@ public final class Lrc {
         return out;
     }
 
-    private static double seconds(String min, String sec, String frac) {
-        double t = Integer.parseInt(min) * 60.0 + Integer.parseInt(sec);
-        if (frac != null) t += Integer.parseInt(frac) / Math.pow(10, frac.length());
-        return t;
+    /** Takes a "v1:" style mark off the front of a line. {@code singer[0]} receives who it names. */
+    public static String stripMark(String words, int[] singer) {
+        singer[0] = UNMARKED;
+        if (words == null) return "";
+        Matcher m = MARK.matcher(words);
+        if (!m.find()) return words;
+        String which = m.group(2) != null ? m.group(2).toLowerCase(Locale.US) : m.group(3);
+        if (which.equals("1") || which.equals("M")) singer[0] = FIRST;
+        else if (which.equals("2") || which.equals("F")) singer[0] = SECOND;
+        else singer[0] = BOTH;
+        return words.substring(m.end()).trim();
     }
 
-    private static String join(List<String> words) {
-        StringBuilder sb = new StringBuilder();
-        for (String w : words) {
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(w);
-        }
-        return sb.toString();
-    }
-
-    /** Everyone named as a singer in the lyrics, in order of first appearance. */
-    public static List<String> singers(List<Line> lines) {
-        List<String> out = new ArrayList<>();
-        for (Line l : lines) for (String s : l.singers) if (!out.contains(s)) out.add(s);
-        return out;
-    }
-
-    /**
-     * Treats lines credited to the band itself (the artist name) as sung by everyone, so a
-     * group's own name does not show up as one of its singers.
-     */
-    public static List<Line> creditBandToEveryone(List<Line> lines, String artist) {
-        if (artist == null || artist.trim().isEmpty()) return lines;
-        String band = simplify(artist);
-        List<Line> out = new ArrayList<>(lines.size());
-        for (Line l : lines) {
-            List<String> s = new ArrayList<>();
-            for (String name : l.singers) if (!simplify(name).equals(band)) s.add(name);
-            out.add(s.size() == l.singers.size() ? l : new Line(l.time, l.text, s, l.wordTimes));
-        }
-        return out;
-    }
-
-    private static String simplify(String s) {
-        return s.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]", "");
-    }
-
-    /** Works out which names in a lyrics text are singers, and how each is spelled. */
-    private static final class Names {
-        /** Lower-cased spelling -> the spelling used for that singer. */
-        private final Map<String, String> known = new LinkedHashMap<>();
-        private final Map<String, Integer> prefixCount = new HashMap<>();
-
-        Names(String[] raw) {
-            // Headers first, so a name a header introduced is recognised at the start of a line too.
-            for (String r : raw) {
-                String rest = STAMP.matcher(r).replaceAll("").trim();
-                List<String> h = header(rest);
-                if (h != null) for (String n : h) learn(n);
-            }
-            for (String r : raw) {
-                String rest = WORD_STAMP.matcher(STAMP.matcher(r).replaceAll("")).replaceAll(" ").replaceAll("\\s+", " ").trim();
-                Matcher m = PREFIX.matcher(rest);
-                if (m.matches() && !SECTION.matcher(m.group(1)).matches()) {
-                    String key = m.group(1).trim().toLowerCase(Locale.ROOT);
-                    Integer c = prefixCount.get(key);
-                    prefixCount.put(key, c == null ? 1 : c + 1);
-                }
-            }
-        }
-
-        /** @return the singers a header line names (empty for everyone), or null if the line is not a header */
-        List<String> header(String text) {
-            if (text.isEmpty() || TAG.matcher(text).matches()) return null;
-            Matcher m = BRACKETED.matcher(text);
-            if (!m.matches()) return null;
-            String inside = m.group(1).trim();
-            int colon = inside.indexOf(':');
-            if (colon >= 0) return split(inside.substring(colon + 1));
-            if (SECTION.matcher(inside).matches()) return new ArrayList<>();
-            // "[Beyonce]" on its own names the singer.
-            return split(inside);
-        }
-
-        /** @return {name, rest of the line} when the line starts with a singer's name, else null */
-        String[] prefix(String line) {
-            Matcher m = PREFIX.matcher(line);
-            if (!m.matches()) return null;
-            String name = m.group(1).trim();
-            if (SECTION.matcher(name).matches()) return null;
-            String key = name.toLowerCase(Locale.ROOT);
-            boolean declared = known.containsKey(key) || GROUP.matcher(name).matches();
-            Integer count = prefixCount.get(key);
-            // A one-off "Word: ..." is more likely part of the lyric than a singer's name.
-            if (!declared && (count == null || count < 2)) return null;
-            return new String[] {name, m.group(2)};
-        }
-
-        List<String> split(String names) {
-            List<String> out = new ArrayList<>();
-            String cleaned = names.replaceAll("[()\\[\\]{}*]", " ").replaceAll("\\s+", " ").trim();
-            for (String part : NAME_SPLIT.split(cleaned)) {
-                String n = part.trim();
-                if (n.isEmpty()) continue;
-                if (GROUP.matcher(n).matches()) return new ArrayList<>();
-                String spelled = learn(n);
-                if (!out.contains(spelled)) out.add(spelled);
-            }
-            return out;
-        }
-
-        /** Remembers a name; "Kelly" and "Kelly Rowland" are the same singer. */
-        private String learn(String name) {
-            String n = name.trim();
-            if (n.isEmpty() || GROUP.matcher(n).matches()) return n;
-            String key = n.toLowerCase(Locale.ROOT);
-            String have = known.get(key);
-            if (have != null) return have;
-            for (Map.Entry<String, String> e : known.entrySet()) {
-                String k = e.getKey();
-                if (key.startsWith(k + " ") || k.startsWith(key + " ")) {
-                    known.put(key, e.getValue());
-                    return e.getValue();
-                }
-            }
-            known.put(key, n);
-            return n;
-        }
-    }
-
-    /**
-     * The sung lines of timed lyrics as written, without their times: a "Name:" in front of a
-     * line stays, so timing them again keeps who sings what. Lines that are only a time (gaps),
-     * info tags and headers are left out.
-     */
-    public static List<String> sungLines(String text) {
-        List<String> out = new ArrayList<>();
-        if (text == null) return out;
-        for (String raw : text.split("\\r?\\n")) {
-            Matcher m = STAMP.matcher(raw);
-            int end = 0;
-            boolean timed = false;
-            while (m.find() && m.start() == end) {
-                end = m.end();
-                timed = true;
-            }
-            if (!timed) continue;
-            String rest = WORD_STAMP.matcher(raw.substring(end)).replaceAll("").replaceAll("\\s+", " ").trim();
-            if (rest.isEmpty() || TAG.matcher(rest).matches() || BRACKETED.matcher(rest).matches()) continue;
-            out.add(rest);
-        }
-        return out;
+    /** The mark written in front of a line for a singer ("" for unmarked). */
+    public static String mark(int singer) {
+        return singer == FIRST ? "v1: " : singer == SECOND ? "v2: " : singer == BOTH ? "vb: " : "";
     }
 
     /** Splits pasted lyrics into the lines that will be shown, dropping blanks and "[Chorus]" style headers. */
     public static List<String> plainLines(String text) {
+        return plainLines(text, null);
+    }
+
+    /**
+     * As above, and when the names of the song's artists are given, a header that names one
+     * ("[Verse 2: Travis Scott]", as lyric sites write them) marks the lines under it as theirs.
+     */
+    public static List<String> plainLines(String text, List<String> artists) {
         List<String> out = new ArrayList<>();
         if (text == null) return out;
+        int current = UNMARKED;
         for (String raw : text.split("\\r?\\n")) {
             String s = raw.replaceAll("\\s+", " ").trim();
             if (s.isEmpty()) continue;
-            if (isHeaderLine(s)) continue;
-            out.add(s);
+            if (s.matches("^[\\[(].*[\\])]$") && s.length() < 80 && (s.length() < 40 || s.indexOf(':') > 0)) {
+                if (artists != null && s.startsWith("[")) current = singerNamed(s, artists);
+                continue;
+            }
+            int[] own = new int[1];
+            String words = stripMark(s, own);
+            if (words.isEmpty()) continue;
+            int singer = own[0] != UNMARKED ? own[0] : current;
+            out.add(mark(singer) + words);
         }
         return out;
     }
 
-    private static boolean isHeaderLine(String s) {
-        return s.matches("^[\\[(].*[\\])]$") && s.length() < 80;
+    /** Which of the two artists a section header names: one, the other, both, or neither. */
+    static int singerNamed(String header, List<String> artists) {
+        String h = header.toLowerCase(Locale.US);
+        int colon = h.indexOf(':');
+        if (colon < 0) return UNMARKED;
+        h = h.substring(colon + 1);
+        boolean first = artists.size() > 0 && names(h, artists.get(0));
+        boolean second = artists.size() > 1 && names(h, artists.get(1));
+        return first && second ? BOTH : first ? FIRST : second ? SECOND : UNMARKED;
+    }
+
+    private static boolean names(String haystack, String artist) {
+        if (artist == null) return false;
+        // A part that stands for several guests ("B & C") is named when any one of them is
+        for (String one : artist.split("\\s+&\\s+")) {
+            String a = one.trim().toLowerCase(Locale.US);
+            if (a.length() >= 2 && haystack.contains(a)) return true;
+        }
+        return false;
     }
 
     /**
-     * Puts the singer headers of the original lyrics back into lyrics that were timed by
-     * tapping (which only times the sung lines), each before the line it came before.
+     * The singers of a song, from how its artist is written: "Don Toliver feat. Travis Scott",
+     * "A & B", "A, B", "A x B", and a "(feat. B)" in the title. At most two are returned, the
+     * main artist first; one name (or none) means there is nobody to split the lines between.
      */
-    public static String restoreHeaders(String original, String timed) {
-        if (original == null || timed == null) return timed;
-        List<String> sung = new ArrayList<>();
-        Map<Integer, List<String>> before = new HashMap<>();
-        boolean timedOriginal = hasTimestamps(original);
-        for (String raw : original.split("\\r?\\n")) {
+    public static List<String> artists(String artist, String title) {
+        List<String> all = allArtists(artist, title);
+        if (all.size() <= 2) return all;
+        // The game has two parts to give out: the main artist, and the guests together
+        List<String> out = new ArrayList<>();
+        out.add(all.get(0));
+        StringBuilder guests = new StringBuilder();
+        for (int i = 1; i < all.size(); i++) guests.append(i > 1 ? " & " : "").append(all.get(i));
+        out.add(guests.toString());
+        return out;
+    }
+
+    /** Every artist named, however many, the main artist first. */
+    public static List<String> allArtists(String artist, String title) {
+        List<String> out = new ArrayList<>();
+        String all = artist == null ? "" : artist;
+        if (title != null) {
+            Matcher m = Pattern.compile("[\\[(]\\s*(?:feat\\.?|ft\\.?|featuring|with)\\s+([^\\])]+)[\\])]", Pattern.CASE_INSENSITIVE).matcher(title);
+            if (m.find()) all = all + " feat. " + m.group(1);
+        }
+        String[] parts = all.split("(?i)\\s*(?:,|&|;|/|\\+|\\bfeat\\.?(?=\\s)|\\bft\\.?(?=\\s)|\\bfeaturing\\b|\\bwith\\b|\\bvs\\.?(?=\\s)|\\sx\\s|\\sand\\s)\\s*");
+        for (String p : parts) {
+            String name = p.replaceAll("[()\\[\\]]", " ").replaceAll("\\s+", " ").trim();
+            if (name.isEmpty()) continue;
+            boolean seen = false;
+            for (String o : out) if (o.equalsIgnoreCase(name)) seen = true;
+            if (!seen) out.add(name);
+        }
+        return out;
+    }
+
+    /**
+     * Names found after the colon in section headers of plain lyrics, as lyric sites write them:
+     * "[Verse 2: Travis Scott]", "[Chorus: Don Toliver & Travis Scott]". In order of first
+     * appearance, without repeats.
+     */
+    public static List<String> headerSingers(String plain) {
+        List<String> out = new ArrayList<>();
+        if (plain == null) return out;
+        for (String raw : plain.split("\\r?\\n")) {
             String s = raw.trim();
-            String rest = STAMP.matcher(s).replaceAll("").trim();
-            if (rest.isEmpty()) continue;
-            if (TAG.matcher(rest).matches()) continue;
-            if (BRACKETED.matcher(rest).matches() && rest.length() < 80) {
-                List<String> list = before.get(sung.size());
-                if (list == null) before.put(sung.size(), list = new ArrayList<>());
-                list.add(rest);
+            if (!s.startsWith("[") || !s.endsWith("]") || s.length() > 80) continue;
+            int colon = s.indexOf(':');
+            if (colon < 0) continue;
+            for (String name : allArtists(s.substring(colon + 1, s.length() - 1), null)) {
+                boolean seen = false;
+                for (String o : out) if (o.equalsIgnoreCase(name)) seen = true;
+                if (!seen && name.length() >= 2 && name.length() <= 40) out.add(name);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The two singers of a song from everything that names them: how the artist is written (the
+     * file's tags, the lyric service's entry, the encyclopedia's credit) and, failing that, the
+     * names in the lyrics' own section headers. The first of {@code artistSpellings} that names
+     * two wins; otherwise the main artist plus the first other name in the headers.
+     */
+    public static List<String> findSingers(String title, String plainLyrics, String... artistSpellings) {
+        List<String> main = new ArrayList<>();
+        for (String spelling : artistSpellings) {
+            List<String> found = artists(spelling, title);
+            if (found.size() >= 2) return found;
+            if (main.isEmpty()) main = found;
+        }
+        List<String> out = new ArrayList<>(main);
+        if (out.size() >= 2) return out;
+        StringBuilder guests = new StringBuilder();
+        for (String name : headerSingers(plainLyrics)) {
+            boolean seen = false;
+            for (String o : out) {
+                String a = o.toLowerCase(Locale.US), b = name.toLowerCase(Locale.US);
+                if (a.equals(b) || a.contains(b) || b.contains(a)) seen = true;
+            }
+            if (out.isEmpty()) out.add(name);
+            else if (!seen) guests.append(guests.length() > 0 ? " & " : "").append(name);
+        }
+        if (guests.length() > 0) out.add(guests.toString());
+        return out;
+    }
+
+    private static String key(String words) {
+        return words.toLowerCase(Locale.US).replaceAll("[^\\p{L}\\p{Nd}]+", "");
+    }
+
+    /**
+     * Carries the singers named in plain lyrics' section headers over to timed lyrics of the same
+     * song. Timed lyrics hardly ever say who sings; the plain text of the same entry often does
+     * ("[Verse 2: Travis Scott]"). Lines are matched by their words, in order, so a chorus that
+     * comes round again is matched to the right time round.
+     *
+     * @return the timed lyrics with marks, or null when the plain lyrics name nobody (or too few
+     *         lines could be matched to trust it)
+     */
+    public static String markFromHeaders(String synced, String plain, List<String> artists) {
+        if (synced == null || plain == null || artists == null || artists.size() < 2) return null;
+        List<String> marked = plainLines(plain, artists);
+        List<String> keys = new ArrayList<>();
+        List<Integer> who = new ArrayList<>();
+        boolean any = false;
+        for (String l : marked) {
+            int[] singer = new int[1];
+            String words = stripMark(l, singer);
+            keys.add(key(words));
+            who.add(singer[0]);
+            any |= singer[0] != UNMARKED;
+        }
+        if (!any) return null;
+
+        List<Line> lines = parse(synced);
+        List<Line> out = new ArrayList<>();
+        int at = 0, matched = 0, withWords = 0, firsts = 0, seconds = 0;
+        for (Line l : lines) {
+            if (l.text.isEmpty() || l.singer != UNMARKED) {
+                out.add(l);
                 continue;
             }
-            if (!timedOriginal && isHeaderLine(rest)) continue;
-            if (timedOriginal && !STAMP.matcher(s).find()) continue;
-            sung.add(rest);
-        }
-        if (before.isEmpty()) return timed;
-        StringBuilder sb = new StringBuilder();
-        int index = 0;
-        for (String raw : timed.split("\\r?\\n")) {
-            if (STAMP.matcher(raw).find()) {
-                List<String> h = before.get(index);
-                if (h != null) for (String x : h) sb.append(x).append('\n');
-                index++;
+            withWords++;
+            String k = key(l.text);
+            int found = -1;
+            // The same line a little further on: lyric files differ by a dropped or doubled line
+            for (int j = at; j < Math.min(keys.size(), at + 6) && found < 0; j++) {
+                if (!k.isEmpty() && (keys.get(j).equals(k) || keys.get(j).startsWith(k) || k.startsWith(keys.get(j)) && keys.get(j).length() >= 6)) found = j;
             }
-            sb.append(raw).append('\n');
+            if (found < 0) {
+                out.add(l);
+                continue;
+            }
+            at = found + 1;
+            matched++;
+            int singer = who.get(found);
+            if (singer == FIRST) firsts++;
+            if (singer == SECOND) seconds++;
+            out.add(new Line(l.time, l.text, singer));
         }
-        List<String> tail = before.get(index);
-        if (tail != null) for (String x : tail) sb.append(x).append('\n');
-        return sb.toString();
+        // Only worth using when the two texts really are the same song, and both singers appear
+        if (withWords == 0 || matched < 0.6 * withWords || seconds == 0 || firsts + seconds < 2) return null;
+        // Lines under a header that names nobody ("[Chorus]") belong to the main artist
+        List<Line> filled = new ArrayList<>();
+        for (Line l : out) filled.add(l.text.isEmpty() || l.singer != UNMARKED ? l : new Line(l.time, l.text, FIRST));
+        return format(filled);
     }
 
     public static String format(List<Line> lines) {
         StringBuilder sb = new StringBuilder();
         for (Line l : lines) {
-            sb.append(stamp(l.time)).append(l.text).append('\n');
+            sb.append(stamp(l.time)).append(l.text.isEmpty() ? "" : mark(l.singer)).append(l.text).append('\n');
         }
         return sb.toString();
+    }
+
+    /** A line of its own in lyrics text saying the times were set by hand and must be left alone. */
+    public static final String KEEP_TIMES = "[timing:manual]";
+
+    /**
+     * True when the lyrics' times were set on purpose (moved by hand in the app, or carrying an
+     * "[offset:]" line), so the converter must not line them up with the voice by itself.
+     */
+    public static boolean keepsTiming(String text) {
+        if (text == null) return false;
+        return text.toLowerCase(Locale.US).contains(KEEP_TIMES) || OFFSET.matcher(text).find();
+    }
+
+    /**
+     * The same timed lyrics with every line moved by {@code seconds} (more than 0 is later), marked
+     * so the converter keeps these times. Text without time stamps is returned as it is.
+     */
+    public static String shiftText(String text, double seconds) {
+        List<Line> lines = parse(text);
+        if (lines.isEmpty()) return text;
+        List<Line> moved = new ArrayList<>(lines.size());
+        for (Line l : lines) moved.add(new Line(Math.max(0, l.time + seconds), l.text, l.singer));
+        return KEEP_TIMES + "\n" + format(moved);
+    }
+
+    /**
+     * Reads the bytes of a lyrics file as text. Most are UTF-8, but Korean, Japanese, Chinese and
+     * Russian files are often in the older encodings of their countries, or in UTF-16; read as
+     * UTF-8 those turn into boxes and question marks.
+     */
+    public static String decode(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return "";
+        int n = bytes.length;
+        if (n >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            return new String(bytes, 3, n - 3, java.nio.charset.StandardCharsets.UTF_8);
+        }
+        if (n >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            return new String(bytes, 2, n - 2, java.nio.charset.StandardCharsets.UTF_16LE);
+        }
+        if (n >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            return new String(bytes, 2, n - 2, java.nio.charset.StandardCharsets.UTF_16BE);
+        }
+        String utf8 = strict(bytes, "UTF-8");
+        if (utf8 != null) return utf8;
+
+        // Not UTF-8: the encoding whose reading has the most letters of the script it is for
+        String[] names = {"EUC-KR", "Shift_JIS", "GB18030", "Big5", "windows-1251"};
+        String best = null;
+        double bestScore = 0.6;
+        for (String name : names) {
+            String text = strict(bytes, name);
+            if (text == null) continue;
+            int other = 0, home = 0, plain = 0;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c < 0x80) {
+                    if (Character.isLetter(c)) plain++;
+                    continue;
+                }
+                other++;
+                Character.UnicodeScript script = Character.UnicodeScript.of(c);
+                boolean fits;
+                switch (name) {
+                    case "EUC-KR": fits = script == Character.UnicodeScript.HANGUL; break;
+                    case "Shift_JIS": fits = script == Character.UnicodeScript.HIRAGANA || script == Character.UnicodeScript.KATAKANA; break;
+                    case "windows-1251": fits = script == Character.UnicodeScript.CYRILLIC; break;
+                    default: fits = script == Character.UnicodeScript.HAN; break;
+                }
+                if (fits) home++;
+            }
+            if (other == 0) continue;
+            // A few accented letters in English, French or Spanish words also read as "valid"
+            // Chinese; real lyrics in these languages are mostly not plain letters
+            if (other * 3 < plain) continue;
+            // Japanese is part kana, part Chinese characters: a third kana is plenty
+            double score = (double) home / other * ("Shift_JIS".equals(name) ? 2.5 : 1.0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = text;
+            }
+        }
+        if (best != null) return best;
+        try {
+            return new String(bytes, "windows-1252");
+        } catch (java.io.UnsupportedEncodingException e) {
+            return new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1);
+        }
+    }
+
+    /** The bytes read in the named encoding, or null when they are not valid in it. */
+    private static String strict(byte[] bytes, String charset) {
+        try {
+            return java.nio.charset.Charset.forName(charset).newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+        } catch (java.nio.charset.CharacterCodingException | IllegalArgumentException e) {
+            return null;
+        }
     }
 
     public static String stamp(double seconds) {

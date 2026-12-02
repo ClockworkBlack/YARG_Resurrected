@@ -3,192 +3,309 @@ package com.clockworkblack.yargconverter.core;
 import java.util.Arrays;
 
 /**
- * Streaming analysis of a separated vocal part: how loud the voice is and which note it is on,
- * about 86 times a second. Used to time lyrics to the singing and to give vocal notes their pitch.
+ * Listens to a voice on its own (the separated vocals) and writes down, a hundred times a
+ * second, how loud it is, which note is being sung, and the colour of the voice.
  *
- * The audio is first brought down to a quarter of its sample rate (a voice's pitch and its
- * syllables are all well below 5 kHz), then each frame's pitch is found with the YIN method:
- * the delay at which the waveform best repeats itself is the length of one cycle.
+ * Feed mono samples as they arrive; only a few numbers per frame are kept, so the vocals of a
+ * whole song never have to sit in memory. The result is what {@link VocalCharter} turns into
+ * the notes a singer follows in the game.
  */
 public final class VocalAnalyzer {
-    /** Lowest and highest singing pitch looked for. */
-    private static final double F0_MIN_HZ = 65.0, F0_MAX_HZ = 1100.0;
-    /** YIN's "how well it repeats" threshold; lower is stricter. */
-    private static final double YIN_THRESHOLD = 0.20;
-    private static final int TAPS = 31;
+    /** Lowest and highest notes looked for: about C#2 (a deep rap voice) to past C6 (a high belt). */
+    private static final double MIN_HZ = 70.0, MAX_HZ = 1250.0;
+    /** A frame counts as a clear tone as soon as its "how unlike itself one cycle later" score dips this low. */
+    private static final float DIP_BELOW = 0.12f;
+    /** ...and as some kind of tone at all up to here. Above this it is breath, consonants or noise. */
+    private static final float VOICED_BELOW = 0.30f;
+    /** Bands the colour of the voice is measured in. */
+    public static final int BANDS = 14;
+    private static final double TIMBRE_LO_HZ = 150.0, TIMBRE_HI_HZ = 5000.0;
 
-    private final int inRate;
-    private final int decim;
-    private final int rate;
-    private final int hop;
-    private final int window;
-    private final int maxLag;
-    private final int minLag;
-    private final float[] filter = new float[TAPS];
-    private final float[] inBuf = new float[TAPS];
-    private int inFill;
-    private long inCount;
-
-    private final float[] buf;
-    private int filled;
-    private final double[] diff;
-
-    private float[] rms = new float[4096];
-    private float[] midi = new float[4096];
-    private float[] conf = new float[4096];
-    private int frames;
-    private long totalSamples;
-
-    public VocalAnalyzer(int sampleRate) {
-        if (sampleRate < 8000) throw new IllegalArgumentException("Unsupported sample rate " + sampleRate);
-        inRate = sampleRate;
-        decim = sampleRate >= 32000 ? 4 : sampleRate >= 16000 ? 2 : 1;
-        rate = sampleRate / decim;
-        // About 86 frames a second, like AudioAnalyzer, so times line up frame for frame.
-        hop = Math.max(32, (int) Math.round(rate / 86.13));
-        maxLag = (int) Math.ceil(rate / F0_MIN_HZ);
-        minLag = Math.max(2, (int) Math.floor(rate / F0_MAX_HZ));
-        window = maxLag + Math.max(256, (int) (rate * 0.035));
-        buf = new float[window];
-        diff = new double[maxLag + 2];
-        // Low-pass at 0.4 of the new Nyquist frequency (windowed sinc).
-        double cutoff = 0.4 / decim;
-        double sum = 0;
-        for (int i = 0; i < TAPS; i++) {
-            int k = i - TAPS / 2;
-            double sinc = k == 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * k) / (Math.PI * k);
-            double w = 0.54 - 0.46 * Math.cos(2 * Math.PI * i / (TAPS - 1));
-            filter[i] = (float) (sinc * w);
-            sum += filter[i];
-        }
-        for (int i = 0; i < TAPS; i++) filter[i] /= (float) sum;
-    }
-
-    public void feed(float[] mono, int off, int len) {
-        totalSamples += len;
-        for (int i = 0; i < len; i++) {
-            System.arraycopy(inBuf, 1, inBuf, 0, TAPS - 1);
-            inBuf[TAPS - 1] = mono[off + i];
-            if (inFill < TAPS) inFill++;
-            if (inCount++ % decim != 0) continue;
-            float y = 0;
-            if (decim == 1) {
-                y = inBuf[TAPS - 1];
-            } else {
-                for (int k = 0; k < TAPS; k++) y += filter[k] * inBuf[k];
-            }
-            push(y);
-        }
-    }
-
-    private void push(float y) {
-        buf[filled++] = y;
-        if (filled == window) {
-            processFrame();
-            System.arraycopy(buf, hop, buf, 0, window - hop);
-            filled = window - hop;
-        }
-    }
-
-    private void processFrame() {
-        if (frames == rms.length) {
-            int n = frames * 2;
-            rms = Arrays.copyOf(rms, n);
-            midi = Arrays.copyOf(midi, n);
-            conf = Arrays.copyOf(conf, n);
-        }
-        int w = window - maxLag;
-        // Loudness of the newest stretch (the part the pitch describes best).
-        double e = 0;
-        for (int i = window - w; i < window; i++) e += buf[i] * buf[i];
-        float level = (float) Math.sqrt(e / w);
-        rms[frames] = level;
-        midi[frames] = Float.NaN;
-        conf[frames] = 0f;
-        if (level > 1e-4f) {
-            // YIN difference function and its cumulative-mean normalisation.
-            diff[0] = 1;
-            double running = 0;
-            int best = -1;
-            for (int lag = 1; lag <= maxLag; lag++) {
-                double d = 0;
-                for (int i = 0; i < w; i++) {
-                    double x = buf[i] - buf[i + lag];
-                    d += x * x;
-                }
-                running += d;
-                diff[lag] = running > 0 ? d * lag / running : 1;
-            }
-            for (int lag = minLag; lag < maxLag; lag++) {
-                if (diff[lag] < YIN_THRESHOLD) {
-                    while (lag + 1 < maxLag && diff[lag + 1] < diff[lag]) lag++;
-                    best = lag;
-                    break;
-                }
-            }
-            if (best < 0) {
-                // No clear repeat: take the best one, but only trust it if it is fairly clear.
-                double min = 1;
-                for (int lag = minLag; lag < maxLag; lag++) {
-                    if (diff[lag] < min) {
-                        min = diff[lag];
-                        best = lag;
-                    }
-                }
-                if (min > 0.45) best = -1;
-            }
-            if (best > minLag && best < maxLag) {
-                double a = diff[best - 1], b = diff[best], c = diff[best + 1];
-                double denom = a - 2 * b + c;
-                double shift = Math.abs(denom) > 1e-12 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / denom)) : 0;
-                double hz = rate / (best + shift);
-                midi[frames] = (float) (69 + 12 * Math.log(hz / 440.0) / Math.log(2));
-                conf[frames] = (float) Math.max(0, Math.min(1, 1 - b));
-            }
-        }
-        frames++;
-    }
-
-    /** Per-frame measurements of the vocals. */
-    public static final class Track {
+    /** What was heard, frame by frame. */
+    public static final class Voice {
+        /** Frames per second (about 100). */
         public final double fps;
-        /** Seconds from the start of the song to the moment frame 0 describes. */
-        public final double frameOffset;
+        /** Length of the audio in seconds. */
         public final double duration;
-        public final float[] rms;
-        /** Sung pitch as a MIDI note number (fractional), NaN when there is no clear pitch. */
+        /** Seconds from the start of the audio to the middle of frame 0. */
+        public final double frameOffset;
+        /** The note being sung, as a MIDI note number with fractions (69 = A 440 Hz); NaN when no note is heard. */
         public final float[] midi;
-        /** 0..1: how clear the pitch is. */
-        public final float[] conf;
+        /** 0..1: how clean that note is (1 = a pure steady tone). */
+        public final float[] clarity;
+        /** Loudness of each frame. */
+        public final float[] level;
+        /** Colour of the voice: frames x {@link #BANDS} band strengths, with overall loudness taken out. */
+        public final float[] timbre;
 
-        public Track(double fps, double frameOffset, double duration, float[] rms, float[] midi, float[] conf) {
+        Voice(double fps, double duration, double frameOffset, float[] midi, float[] clarity, float[] level, float[] timbre) {
             this.fps = fps;
-            this.frameOffset = frameOffset;
             this.duration = duration;
-            this.rms = rms;
+            this.frameOffset = frameOffset;
             this.midi = midi;
-            this.conf = conf;
+            this.clarity = clarity;
+            this.level = level;
+            this.timbre = timbre;
         }
 
         public int frames() {
-            return rms.length;
+            return level.length;
         }
 
-        public double timeOf(int frame) {
+        public double timeOf(double frame) {
             return frameOffset + frame / fps;
         }
 
+        /** Frame nearest to a time, kept inside the audio. */
         public int frameAt(double time) {
             int f = (int) Math.round((time - frameOffset) * fps);
             return Math.max(0, Math.min(frames() - 1, f));
         }
+
+        /**
+         * The loudness above which the voice counts as "singing right now". It is set against how
+         * loud this voice gets, so the faint leftovers of other instruments that a separation
+         * always leaves behind stay below it.
+         */
+        public float gate() {
+            int n = frames();
+            if (n == 0) return 1e-4f;
+            float[] sorted = level.clone();
+            Arrays.sort(sorted);
+            float loud = sorted[(int) Math.min(n - 1, Math.round(n * 0.97))];
+            return Math.max(1e-4f, loud * 0.07f);
+        }
     }
 
-    public Track finish() {
-        double fps = (double) rate / hop;
-        // A frame describes the newest part of its window: the middle of the last stretch.
-        double offset = (window - (window - maxLag) / 2.0) / rate + (TAPS / 2.0) / inRate;
-        return new Track(fps, offset, (double) totalSamples / inRate,
-                Arrays.copyOf(rms, frames), Arrays.copyOf(midi, frames), Arrays.copyOf(conf, frames));
+    private final int sampleRate;
+    /** Only every Nth sample is kept (after filtering): voices need no detail above 5 kHz. */
+    private final int decimate;
+    private final double rate;
+    private final float[] fir;
+    private final float[] ring;
+    private int ringPos;
+    private int phase;
+
+    private final int frameSize;
+    private final int hop;
+    private final int tauMin, tauMax, window;
+    private final float[] frame;
+    private int filled;
+    private long totalSamples;
+
+    private final double[] squares;
+    private final float[] cmnd;
+    private final Fft fft;
+    private final float[] hann;
+    private final float[] re, im;
+    private final int[] bandOfBin;
+    private final int fftSize;
+
+    private float[] midi = new float[4096];
+    private float[] clarity = new float[4096];
+    private float[] level = new float[4096];
+    private float[] timbre = new float[4096 * BANDS];
+    private int count;
+
+    public VocalAnalyzer(int sampleRate) {
+        this.sampleRate = sampleRate;
+        decimate = Math.max(1, (int) Math.round(sampleRate / 11025.0));
+        rate = (double) sampleRate / decimate;
+
+        // Low-pass filter in front of the thinning-out, so nothing folds back as a false tone.
+        int taps = decimate == 1 ? 1 : 12 * decimate + 1;
+        fir = new float[taps];
+        if (taps == 1) {
+            fir[0] = 1f;
+        } else {
+            double cutoff = 0.45 / decimate;
+            double sum = 0;
+            int mid = (taps - 1) / 2;
+            for (int i = 0; i < taps; i++) {
+                int k = i - mid;
+                double sinc = k == 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * k) / (Math.PI * k);
+                double w = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (taps - 1));
+                fir[i] = (float) (sinc * w);
+                sum += fir[i];
+            }
+            for (int i = 0; i < taps; i++) fir[i] /= (float) sum;
+        }
+        ring = new float[taps * 2];
+
+        // 46 ms of sound at a time: room for more than three cycles of the lowest note.
+        frameSize = Math.max(64, (int) Math.round(rate * 0.046));
+        hop = Math.max(1, (int) Math.round(rate / 100.0));
+        tauMin = Math.max(2, (int) Math.floor(rate / MAX_HZ));
+        tauMax = Math.min(frameSize / 2, (int) Math.ceil(rate / MIN_HZ));
+        window = frameSize - tauMax;
+        frame = new float[frameSize];
+        squares = new double[frameSize + 1];
+        cmnd = new float[tauMax + 1];
+
+        int size = 256;
+        while (size < frameSize) size <<= 1;
+        fftSize = size;
+        fft = new Fft(fftSize);
+        hann = new float[frameSize];
+        for (int i = 0; i < frameSize; i++) hann[i] = (float) (0.5 - 0.5 * Math.cos(2 * Math.PI * i / frameSize));
+        re = new float[fftSize];
+        im = new float[fftSize];
+        // Bands evenly spaced on a pitch-like (mel) scale: narrow where voices differ most.
+        int bins = fftSize / 2;
+        bandOfBin = new int[bins];
+        double hi = Math.min(TIMBRE_HI_HZ, rate * 0.48);
+        double melLo = mel(TIMBRE_LO_HZ), melHi = mel(hi);
+        for (int b = 0; b < bins; b++) {
+            double hz = b * rate / fftSize;
+            if (hz < TIMBRE_LO_HZ || hz >= hi) {
+                bandOfBin[b] = -1;
+                continue;
+            }
+            double pos = (mel(hz) - melLo) / (melHi - melLo) * BANDS;
+            bandOfBin[b] = Math.min(BANDS - 1, (int) pos);
+        }
+    }
+
+    private static double mel(double hz) {
+        return 2595.0 * Math.log10(1.0 + hz / 700.0);
+    }
+
+    /** Adds more of the voice. Any block size works. */
+    public void feed(float[] samples, int offset, int length) {
+        int taps = fir.length;
+        for (int i = 0; i < length; i++) {
+            float x = samples[offset + i];
+            totalSamples++;
+            if (taps == 1) {
+                push(x);
+                continue;
+            }
+            ring[ringPos] = x;
+            ring[ringPos + taps] = x;
+            ringPos++;
+            if (ringPos == taps) ringPos = 0;
+            if (++phase < decimate) continue;
+            phase = 0;
+            // The copy in the second half of the ring makes the last "taps" samples one straight run.
+            float acc = 0f;
+            for (int k = 0; k < taps; k++) acc += ring[ringPos + k] * fir[k];
+            push(acc);
+        }
+    }
+
+    private void push(float x) {
+        frame[filled++] = x;
+        if (filled < frameSize) return;
+        analyzeFrame();
+        System.arraycopy(frame, hop, frame, 0, frameSize - hop);
+        filled = frameSize - hop;
+    }
+
+    private void analyzeFrame() {
+        if (count == level.length) {
+            int cap = count * 2;
+            midi = Arrays.copyOf(midi, cap);
+            clarity = Arrays.copyOf(clarity, cap);
+            level = Arrays.copyOf(level, cap);
+            timbre = Arrays.copyOf(timbre, cap * BANDS);
+        }
+
+        squares[0] = 0;
+        for (int i = 0; i < frameSize; i++) squares[i + 1] = squares[i] + (double) frame[i] * frame[i];
+        float rms = (float) Math.sqrt(squares[frameSize] / frameSize);
+        // Loudness is taken from the middle half of the frame only, so that the short gaps
+        // between words (a few hundredths of a second) show up as gaps.
+        int quarter = frameSize / 4;
+        level[count] = (float) Math.sqrt((squares[frameSize - quarter] - squares[quarter]) / (frameSize - 2 * quarter));
+        midi[count] = Float.NaN;
+        clarity[count] = 0f;
+
+        if (rms > 1e-5f) {
+            // How unlike itself the sound is when slid along by each possible cycle length:
+            // near zero at the true cycle length of a sung note (the "YIN" method).
+            double e0 = squares[window];
+            double running = 0;
+            cmnd[0] = 1f;
+            for (int tau = 1; tau <= tauMax; tau++) {
+                double r = 0;
+                for (int j = 0; j < window; j++) r += frame[j] * frame[j + tau];
+                double d = e0 + (squares[tau + window] - squares[tau]) - 2 * r;
+                if (d < 0) d = 0;
+                running += d;
+                cmnd[tau] = running > 0 ? (float) (d * tau / running) : 1f;
+            }
+            int best = -1;
+            for (int tau = tauMin; tau < tauMax; tau++) {
+                if (cmnd[tau] < DIP_BELOW) {
+                    while (tau + 1 < tauMax && cmnd[tau + 1] < cmnd[tau]) tau++;
+                    best = tau;
+                    break;
+                }
+            }
+            if (best < 0) {
+                best = tauMin;
+                for (int tau = tauMin + 1; tau < tauMax; tau++) if (cmnd[tau] < cmnd[best]) best = tau;
+            }
+            float dip = cmnd[best];
+            if (dip < VOICED_BELOW && best > tauMin && best < tauMax - 1) {
+                // The true cycle length is rarely a whole number of samples: fit a curve
+                // through the dip and its neighbours to find where the bottom really is.
+                double a = cmnd[best - 1], b = cmnd[best], c = cmnd[best + 1];
+                double denom = a - 2 * b + c;
+                double shift = denom > 1e-12 ? 0.5 * (a - c) / denom : 0;
+                if (shift > 1) shift = 1;
+                if (shift < -1) shift = -1;
+                double hz = rate / (best + shift);
+                midi[count] = (float) (69.0 + 12.0 * Math.log(hz / 440.0) / Math.log(2.0));
+                clarity[count] = Math.max(0f, 1f - dip);
+            }
+        }
+
+        // Colour of the voice: how the sound is spread over the bands, loudness taken out.
+        for (int i = 0; i < fftSize; i++) {
+            re[i] = i < frameSize ? frame[i] * hann[i] : 0f;
+            im[i] = 0f;
+        }
+        fft.transform(re, im);
+        int base = count * BANDS;
+        for (int b = 0; b < BANDS; b++) timbre[base + b] = 0f;
+        for (int b = 0; b < bandOfBin.length; b++) {
+            int band = bandOfBin[b];
+            if (band >= 0) timbre[base + band] += re[b] * re[b] + im[b] * im[b];
+        }
+        float mean = 0f;
+        for (int b = 0; b < BANDS; b++) {
+            timbre[base + b] = (float) Math.log(timbre[base + b] + 1e-12);
+            mean += timbre[base + b];
+        }
+        mean /= BANDS;
+        for (int b = 0; b < BANDS; b++) timbre[base + b] -= mean;
+        count++;
+    }
+
+    /** Call once at the end. */
+    public Voice finish() {
+        // Flush what is left with silence so the last word is not cut short.
+        int pad = filled > 0 ? frameSize - filled : 0;
+        for (int i = 0; i < pad && filled > 0; i++) push(0f);
+
+        float[] m = Arrays.copyOf(midi, count);
+        float[] smoothed = m.clone();
+        // A single frame that jumps an octave (the classic slip of any pitch tracker) is
+        // replaced by the middle value of its neighbours.
+        float[] five = new float[5];
+        for (int i = 2; i < count - 2; i++) {
+            if (Float.isNaN(m[i])) continue;
+            int k = 0;
+            for (int j = i - 2; j <= i + 2; j++) if (!Float.isNaN(m[j])) five[k++] = m[j];
+            if (k < 3) continue;
+            Arrays.sort(five, 0, k);
+            float median = five[k / 2];
+            if (Math.abs(m[i] - median) > 5f) smoothed[i] = median;
+        }
+        double fps = rate / hop;
+        double offset = (frameSize / 2.0) / rate - (fir.length - 1) / (2.0 * sampleRate);
+        return new Voice(fps, (double) totalSamples / sampleRate, offset, smoothed,
+                Arrays.copyOf(clarity, count), Arrays.copyOf(level, count), Arrays.copyOf(timbre, count * BANDS));
     }
 }

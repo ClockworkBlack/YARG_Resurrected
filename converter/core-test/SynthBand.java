@@ -29,10 +29,12 @@ final class SynthBand {
     final List<GuitarNote> guitar = new ArrayList<>();
     /** Every bass note, for scoring bass charts. */
     final List<GuitarNote> bassNotes = new ArrayList<>();
-    /** Keyboard chord hits (pitched sounds a chart may fairly follow when the guitar holds). */
-    final List<Double> keysHits = new ArrayList<>();
     /** The instruments on their own, as a perfect separation would return them. */
-    float[] drumsTrack, bassTrack, guitarTrack, keysTrack;
+    float[] drumsTrack, bassTrack, guitarTrack, keysTrack, vocalsTrack;
+    /** Start time of every kick and snare hit. */
+    final List<Double> drumHits = new ArrayList<>();
+    /** Start time of every sung note (busy songs only). */
+    final List<Double> sungNotes = new ArrayList<>();
     private int currentBar;
     final List<Double> beats = new ArrayList<>();
     /** Start time of each measure, plus one extra entry for the end. */
@@ -43,7 +45,7 @@ final class SynthBand {
     final List<int[]> sectionStarts = new ArrayList<>();
 
     private final Random rnd;
-    private float[] drums, bass, gtr, pad;
+    private float[] drums, bass, gtr, pad, vox;
     private double[] beatTime;
 
     /** Busier arrangement: sixteenth-note hi-hats, a sung melody over the verse, a fast riff. */
@@ -54,23 +56,7 @@ final class SynthBand {
     }
 
     SynthBand(int sampleRate, double bpm, double drift, double offset, int beatsPerMeasure, long seed, boolean busy) {
-        this(sampleRate, bpm, drift, offset, beatsPerMeasure, seed, busy, false);
-    }
-
-    /**
-     * A slow R&B record (think Folded or Say My Name): half-time drums with a clap on three,
-     * trap hi-hats in sixteenths with rolls, a long gliding 808, soft electric-piano chords and a
-     * clean, fingerpicked guitar whose notes swell in instead of snapping.
-     */
-    static SynthBand rnb(int sampleRate, double bpm, long seed) {
-        return new SynthBand(sampleRate, bpm, 0.0, 0.35, 4, seed, false, true);
-    }
-
-    private final boolean rnb;
-
-    private SynthBand(int sampleRate, double bpm, double drift, double offset, int beatsPerMeasure, long seed, boolean busy, boolean rnb) {
         this.busy = busy;
-        this.rnb = rnb;
         this.sampleRate = sampleRate;
         this.beatsPerMeasure = beatsPerMeasure;
         this.rnd = new Random(seed);
@@ -92,6 +78,7 @@ final class SynthBand {
         bass = new float[n];
         gtr = new float[n];
         pad = new float[n];
+        vox = new float[n];
 
         char prev = 0;
         int sectionBar = 0;
@@ -104,21 +91,21 @@ final class SynthBand {
             }
             sectionOf.add(c);
             currentBar = b;
-            if (rnb) barRnb(b, sectionBar, c);
-            else if (beatsPerMeasure == 4) bar44(b, sectionBar, c);
+            if (beatsPerMeasure == 4) bar44(b, sectionBar, c);
             else bar34(b, sectionBar, c);
             sectionBar++;
         }
         // Guitar goes through an amp: soft clipping adds the gritty overtones of distortion.
         for (int i = 0; i < n; i++) {
-            gtr[i] = rnb ? gtr[i] * 0.6f : (float) Math.tanh(gtr[i] * 2.2) * 0.33f;
-            audio[i] = drums[i] + bass[i] + gtr[i] + pad[i] + (float) ((rnd.nextDouble() * 2 - 1) * 0.0015);
+            gtr[i] = (float) Math.tanh(gtr[i] * 2.2) * 0.33f;
+            audio[i] = drums[i] + bass[i] + gtr[i] + pad[i] + vox[i] + (float) ((rnd.nextDouble() * 2 - 1) * 0.0015);
         }
         drumsTrack = drums;
         bassTrack = bass;
         guitarTrack = gtr;
         keysTrack = pad;
-        drums = bass = gtr = pad = null;
+        vocalsTrack = vox;
+        drums = bass = gtr = pad = vox = null;
     }
 
     private double at(int bar, double slot16) {
@@ -186,104 +173,6 @@ final class SynthBand {
         }
     }
 
-    // R&B: chords as {root, third, fifth, seventh, ninth} offsets over a minor-ish loop.
-    private static final int[] RNB_ROOTS = {45, 41, 48, 43}; // A, F, C, G
-    private static final int[] RNB_ARP = {0, 7, 12, 16, 14, 12, 7, 19};
-    // {slot, midi, length in sixteenths}: a lead with a quick pair of sixteenths and a hold.
-    private static final int[][][] RNB_LEAD = {
-        {{0, 69, 3}, {4, 72, 2}, {6, 71, 1}, {7, 69, 1}, {8, 67, 6}, {14, 64, 2}},
-        {{0, 65, 4}, {4, 67, 2}, {6, 69, 2}, {8, 72, 3}, {11, 71, 1}, {12, 69, 4}}};
-
-    private void barRnb(int bar, int sectionBar, char section) {
-        double sixteenth = (at(bar, 4) - at(bar, 0)) / 4;
-        int root = RNB_ROOTS[sectionBar % 4];
-        boolean drums = section == 'V' || section == 'C' || (section == 'I' && sectionBar >= 2);
-        if (section == 'O') {
-            if (sectionBar == 0) {
-                softNote(bar, 0, root, sixteenth * 30, 0.5f);
-                epChord(at(bar, 0), root + 12, sixteenth * 30);
-            }
-            return;
-        }
-        epChord(at(bar, 0), root + 12, sixteenth * 10);
-        epChord(at(bar, 10), root + 12, sixteenth * 6);
-        if (drums) {
-            // Trap hats: sixteenths, every other bar ending in a roll of thirty-seconds.
-            boolean roll = sectionBar % 2 == 1;
-            for (int s = 0; s < 16; s++) {
-                if (roll && s >= 12) {
-                    hatSoft(at(bar, s), 0.07f);
-                    hatSoft(at(bar, s + 0.5), 0.05f);
-                } else {
-                    hatSoft(at(bar, s), s % 2 == 0 ? 0.08f : 0.045f);
-                }
-            }
-        }
-        if (section == 'V' || section == 'C') {
-            if (sectionBar == 0 && section == 'C') crash(at(bar, 0));
-            kick(at(bar, 0), 1f);
-            if (sectionBar % 2 == 1) kick(at(bar, 3), 0.55f);
-            kick(at(bar, 10), 0.8f);
-            clap(at(bar, 8));
-            bass808(at(bar, 0), root - 24, sixteenth * 9.5);
-            bass808(at(bar, 10), root - 24 + (sectionBar % 2 == 0 ? 0 : 3), sixteenth * 5.5);
-        }
-        if (section == 'C') {
-            for (int[] nt : RNB_LEAD[sectionBar % 2]) softNote(bar, nt[0], nt[1], sixteenth * nt[2] * 0.95, 0.55f);
-        } else {
-            // Fingerpicked eighths that ring into each other, with a sixteenth pickup now and then.
-            for (int i = 0; i < 8; i++) softNote(bar, i * 2, root + RNB_ARP[i], sixteenth * 4, 0.42f);
-            if (sectionBar % 4 == 3) softNote(bar, 15, root + 12, sixteenth * 1, 0.38f);
-        }
-    }
-
-    /** A clean, fingerpicked note: no pick click, a soft 12 ms swell. */
-    private void softNote(int bar, double slot, int midi, double len, float amp) {
-        double t = at(bar, slot);
-        guitar.add(new GuitarNote(t, midi, false, bar));
-        string(gtr, t, midi, len, amp, 0, 0.012);
-    }
-
-    /** Electric piano: soft attack, bell-like overtones, fading. Not part of the guitar answers. */
-    private void epChord(double t, int root, double len) {
-        keysHits.add(t);
-        int[] tones = {root, root + 3, root + 7, root + 10};
-        int start = (int) Math.round(t * sampleRate);
-        int count = (int) (len * sampleRate);
-        for (int tone : tones) {
-            double f = hz(tone);
-            for (int i = 0; i < count && start + i < pad.length; i++) {
-                double sec = (double) i / sampleRate;
-                double env = Math.min(1.0, sec / 0.015) * Math.exp(-sec / 0.9) * Math.min(1.0, (count - i) / (0.05 * sampleRate));
-                pad[start + i] += (float) (0.03 * env * (Math.sin(2 * Math.PI * f * sec) + 0.25 * Math.exp(-sec / 0.2) * Math.sin(2 * Math.PI * 7 * f * sec)));
-            }
-        }
-    }
-
-    /** A trap 808: a long sine with a quick downward glide into the note. */
-    private void bass808(double t, int midi, double len) {
-        bassNotes.add(new GuitarNote(t, midi, false, currentBar));
-        int start = (int) Math.round(t * sampleRate);
-        int count = (int) (len * sampleRate);
-        double ph = 0;
-        for (int i = 0; i < count && start + i < bass.length; i++) {
-            double sec = (double) i / sampleRate;
-            double f = hz(midi + 3 * Math.exp(-sec / 0.03));
-            ph += 2 * Math.PI * f / sampleRate;
-            double env = Math.min(1.0, sec / 0.004) * Math.exp(-sec / Math.max(0.4, len)) * Math.min(1.0, (count - i) / (0.02 * sampleRate));
-            bass[start + i] += (float) (0.4 * env * Math.tanh(1.5 * Math.sin(ph)));
-        }
-    }
-
-    private void clap(double t) {
-        for (int k = 0; k < 3; k++) noise(drums, t + k * 0.009, 0.012, 0.22f, false);
-        noise(drums, t + 0.027, 0.18, 0.25f, false);
-    }
-
-    private void hatSoft(double t, float amp) {
-        noise(drums, t, 0.03, amp, true);
-    }
-
     private void bar34(int bar, int sectionBar, char section) {
         double sixteenth = (at(bar, 4) - at(bar, 0)) / 4;
         int root = ROOTS[sectionBar % 4];
@@ -341,17 +230,13 @@ final class SynthBand {
 
     /** A plucked string: eight harmonics, quick attack, slow decay, optional vibrato (in semitones). */
     private void string(float[] out, double t, double midi, double len, float amp, double vibrato) {
-        string(out, t, midi, len, amp, vibrato, 0.004);
-    }
-
-    private void string(float[] out, double t, double midi, double len, float amp, double vibrato, double attack) {
         int start = (int) Math.round(t * sampleRate);
         int count = (int) (len * sampleRate);
         double f = hz(midi);
         double[] phase = new double[8];
         for (int i = 0; i < count && start + i < out.length; i++) {
             double sec = (double) i / sampleRate;
-            double env = Math.min(1.0, sec / attack) * Math.exp(-1.6 * sec / Math.max(0.2, len));
+            double env = Math.min(1.0, sec / 0.004) * Math.exp(-1.6 * sec / Math.max(0.2, len));
             env *= Math.min(1.0, (count - i) / (0.012 * sampleRate));
             double fNow = f * Math.pow(2, vibrato * Math.sin(2 * Math.PI * 5.5 * sec) * Math.min(1, sec / 0.25) / 12.0);
             double v = 0;
@@ -365,15 +250,16 @@ final class SynthBand {
 
     /** A sung note: soft attack, vibrato, few overtones. Not part of the guitar's "right answers". */
     private void voice(double t, int midi, double len) {
+        sungNotes.add(t);
         int start = (int) Math.round(t * sampleRate);
         int count = (int) (len * sampleRate);
         double f = hz(midi);
         double ph = 0;
-        for (int i = 0; i < count && start + i < pad.length; i++) {
+        for (int i = 0; i < count && start + i < vox.length; i++) {
             double sec = (double) i / sampleRate;
             double env = Math.min(1.0, sec / 0.035) * Math.min(1.0, (count - i) / (0.04 * sampleRate));
             ph += 2 * Math.PI * f * Math.pow(2, 0.3 * Math.sin(2 * Math.PI * 5.2 * sec) / 12.0) / sampleRate;
-            pad[start + i] += (float) (0.16 * env * (Math.sin(ph) + 0.45 * Math.sin(2 * ph) + 0.2 * Math.sin(3 * ph)));
+            vox[start + i] += (float) (0.16 * env * (Math.sin(ph) + 0.45 * Math.sin(2 * ph) + 0.2 * Math.sin(3 * ph)));
         }
     }
 
@@ -406,6 +292,7 @@ final class SynthBand {
     }
 
     private void kick(double t, float amp) {
+        drumHits.add(t);
         int start = (int) Math.round(t * sampleRate);
         int count = (int) (0.16 * sampleRate);
         double ph = 0;
@@ -419,6 +306,7 @@ final class SynthBand {
     }
 
     private void snare(double t) {
+        drumHits.add(t);
         noise(drums, t, 0.16, 0.3f, false);
         int start = (int) Math.round(t * sampleRate);
         int count = (int) (0.1 * sampleRate);

@@ -31,11 +31,25 @@ public final class GuitarCharter {
         public double threshold = 1.0;
         /** False for instruments that play one note at a time (bass). */
         public boolean chords = true;
+        /** True for a separated bass part: notes are held for as long as they stay loud. */
+        public boolean bass;
+        /**
+         * True when the song keeps one steady tempo (music made on a grid): a bass part's Expert
+         * notes may then sit on 32nd-note positions, because what falls between sixteenths there
+         * is played that way (a swung bass line, an 808 hit a 32nd before the beat) and not loose
+         * timing. Other parts keep to sixteenths: on 32nd positions the same note lands now on
+         * one, now on the next from one repeat of a measure to another, and is then taken for a
+         * one-off and left out (Deep Music Mode guitar lost 10-19 points of the instruments' notes
+         * on six real songs).
+         */
+        public boolean fine;
 
         public Options copy() {
             Options o = new Options();
             o.threshold = threshold;
             o.chords = chords;
+            o.bass = bass;
+            o.fine = fine;
             return o;
         }
     }
@@ -48,42 +62,46 @@ public final class GuitarCharter {
     private static final float[] FINE_STRENGTH = {0.8f, 0.7f, 0.8f, 9f};
     private static final float[] OFF_STRENGTH = {0f, 0f, 0.3f, 0f};
     private static final int[] LANES = {3, 4, 5, 5};
+
+    /** How many frets a difficulty (Easy..Expert) uses. */
+    public static int lanes(int difficulty) {
+        return LANES[Math.max(0, Math.min(LANES.length - 1, difficulty))];
+    }
     private static final int[] SUSTAIN_MIN_GAP = {384, 384, 384, 288};
-    // Per difficulty: the shortest time between two notes in seconds, and between two strums of
-    // exactly the same fret(s), which are harder to repeat quickly (above all on a gamepad's
-    // d-pad). Measured in real time, so a stretch where the tempo map runs fast cannot sneak in
-    // notes closer than this.
-    private static final double[] MIN_GAP_SEC = {0.30, 0.20, 0.13, 0.095};
-    private static final double[] SAME_GAP_SEC = {0.36, 0.25, 0.17, 0.14};
-    /** Notes this close after a different fret are hammer-ons (Hard and Expert); anything slower is strummed. */
-    private static final double[] HOPO_SEC = {0, 0, 0.15, 0.17};
-
-    /** Shortest time between two notes on a level (0 Easy .. 3 Expert); same fret twice needs {@link #sameFretGapSeconds}. */
-    public static double minGapSeconds(int level) {
-        return MIN_GAP_SEC[level];
-    }
-
-    public static double sameFretGapSeconds(int level) {
-        return SAME_GAP_SEC[level];
-    }
-
-    /** Longest gap a hammer-on may follow on a level (0 where there are none). */
-    public static double hopoSeconds(int level) {
-        return HOPO_SEC[level];
-    }
-    /** How much stronger a bare drum hit has to be to earn a sixteenth note of its own. */
-    private static final float DRUM_SIXTEENTH = 2.2f;
-    /** The same on beats and eighths. */
-    private static final float DRUM_SLOT = 1.6f;
     // Expert: strength needed on a measure start, a beat, an eighth and a sixteenth. A full band
     // has something on nearly every subdivision; weak in-between sounds are left out so the chart
     // is not a constant stream.
     private static final float[] LEVEL_NEED = {0.10f, 0.10f, 0.20f, 0.45f};
     private static final float MIN_STRENGTH = 0.10f;
+    /** On a steady grid: the shortest a 32nd note may be for 32nd positions to be used. */
+    private static final double FINE_SLOT_MIN_SEC = 0.045;
+    /** On a steady grid: the closest two Expert notes may come (a fast double hit). */
+    private static final double FINE_MIN_GAP_SEC = 0.07;
     /** How much a bare drum hit counts next to a pitched note. */
     private static final float PERC_WEIGHT = 0.4f;
     private static final float TONAL_SHARE = 0.20f;
     private static final float TONAL_CONF = 0.30f;
+    /** How well a bass waveform must line up with itself (0..1) for its pitch reading to count. */
+    private static final float BASS_PITCH_CONF = 0.8f;
+    /** Pitch confidence needed, once a hit on a ringing bass note has settled, to take its reading. */
+    private static final float SURE_PITCH = 0.6f;
+    /** Pitch confidence needed to trust the reading at the hit itself when no settled one is to be had. */
+    private static final float SURE_EARLY_PITCH = 0.85f;
+    /**
+     * A bass note this far under the song's usual bass level (-24 dB) is other instruments leaking
+     * into the separated bass, in a passage where the bass is not playing.
+     */
+    private static final float BASS_FLOOR = 0.063f;
+    /** A held bass note lasts until it is this much quieter than its start (-15 dB). */
+    private static final float BASS_HOLD = 0.178f;
+    /** A bass note still within this of its own start (-6 dB) is still ringing at full strength. */
+    private static final float STILL_FULL = 0.5f;
+    /** A start this soon after the last hit on a ringing bass note is a double hit or a ripple. */
+    private static final double CLOSE_HIT_SEC = 0.1;
+    /** How much louder such a start must get to be a second hit: 3 dB. */
+    private static final float CLOSE_HIT_RISE = 1.413f;
+    /** How much louder a start on a still-ringing bass note must get to be a new hit: 1.5 dB. */
+    private static final float RETRIGGER_RISE = 1.189f;
     /** MIDI pitch above which sounds are charted as single notes (B3). */
     private static final float CHORD_CEILING = 59.5f;
 
@@ -99,6 +117,16 @@ public final class GuitarCharter {
         public float conf;
         /** Pitch-class fingerprint of the new sound, unit length. */
         public float[] print;
+        /** Bass parts: the note before was still ringing at full strength when this one started. */
+        boolean ringing;
+        /** Bass parts: the pitch was read surely once the note had settled. */
+        boolean sure;
+        /**
+         * Bass parts: a hit on a note that was still ringing, which got louder by as much as a
+         * real hit does. Its {@link #strength} says little (the sound hardly changes when an 808
+         * is hit again), so it is a note on the rise in level alone.
+         */
+        boolean rehit;
         /** Group of onsets that sound alike (same note or chord), or -1. */
         public int group = -1;
         /** 0..1: how much of the new energy arrived as distinct pitched tones. */
@@ -119,10 +147,8 @@ public final class GuitarCharter {
         /** Second fret of a chord, or -1. */
         public final int lane2;
         public final long sustain;
-        /** True for a hammer-on (played by changing frets, no strum); false for a strummed note. */
-        public boolean hopo;
 
-        Note(long tick, int lane, int lane2, long sustain) {
+        public Note(long tick, int lane, int lane2, long sustain) {
             this.tick = tick;
             this.lane = lane;
             this.lane2 = lane2;
@@ -140,6 +166,12 @@ public final class GuitarCharter {
         public int soundGroups;
         /** How many measures were recognised as repeats of an earlier measure. */
         public int repeatedMeasures;
+        /** Measures charted as a loop heard under other parts (see lockLoops). */
+        public int loopMeasures;
+        /** Measures charted like the one two or four before them (see linkCycles). */
+        public int cycleMeasures;
+        /** Repeat family of each measure (-1 for none), for checking how a song was understood. */
+        public int[] measureFamily = new int[0];
     }
 
     // ------------------------------------------------------------------ onsets
@@ -221,14 +253,142 @@ public final class GuitarCharter {
             out.add(o);
         }
         if (groupByPitch) {
-            // By note name (C, C sharp, ...): pitch readings of a bass are often an octave out,
-            // but rarely the wrong note. Clear octave jumps are told apart again when frets
-            // are handed out.
-            for (Onset o : out) if (o.tonal) o.group = Math.floorMod(Math.round(o.height), 12);
+            // Which starts are notes, then each note's pitch (read up to the next note), then
+            // its name (C, C sharp, ...) allowing for the song's own tuning: songs are not always
+            // tuned to A = 440 Hz, and a bass that sits between two note names would otherwise
+            // be read as one and then the other.
+            out = bassHits(f, out);
+            for (int i = 0; i < out.size(); i++) {
+                Onset o = out.get(i);
+                int next = i + 1 < out.size() ? out.get(i + 1).frame - 1 : n - 1;
+                if (f.lowPitch != null) o.sure = readBassPitch(f, o, next);
+                else if (o.ringing) o.sure = settledPitch(f, o, next, SURE_PITCH);
+                else if (!o.tonal) settledPitch(f, o, next, TONAL_CONF);
+            }
+            double tuning = tuning(out);
+            Onset last = null;
+            for (Onset o : out) {
+                // A hit on a note that is still ringing reads unclearly at the hit itself (two
+                // notes sound at once, and an 808 starts above its note). Unless its pitch was
+                // read surely afterwards, it is the same note again and gets the same fret.
+                if (o.ringing && last != null && !o.sure && (!o.tonal || o.conf < SURE_EARLY_PITCH)) {
+                    o.tonal = last.tonal;
+                    o.height = last.height;
+                    o.print = last.print;
+                    o.group = last.group;
+                } else if (o.tonal) {
+                    o.group = Math.floorMod(Math.round(o.height - tuning), 12);
+                }
+                last = o;
+            }
         } else {
             groupBySound(out);
         }
         return out;
+    }
+
+    /**
+     * Which note starts of a bass that plays one note at a time (a trap 808 above all) are notes.
+     *
+     * An 808 is often hit again while its last note is still ringing at full strength. Each hit
+     * is a real note, though a heavily compressed 808 only gets 2-3 dB louder at it; right after
+     * a hit, while the 808 drops onto its pitch, a second "start" shows up that gets less than
+     * 1.5 dB louder and is not a note. So on a note that is still ringing, a start counts when
+     * the sound rises at least {@link #RETRIGGER_RISE} from the dip just before it, and
+     * {@link #CLOSE_HIT_RISE} when it comes within {@link #CLOSE_HIT_SEC} of the last hit (a
+     * true double hit, a 32nd note apart, rises that much; a ripple does not). Measured on nine
+     * rap and R&amp;B songs; an earlier cut-off of 4 dB for all threw away most of the real hits.
+     *
+     * Starts far below the song's usual bass level are leakage from other instruments.
+     */
+    private static List<Onset> bassHits(Features f, List<Onset> onsets) {
+        int n = f.frames();
+        int before = Math.max(2, (int) Math.round(f.fps * 0.08));
+        int after = Math.max(2, (int) Math.round(f.fps * 0.06));
+        float[] levels = new float[n];
+        int sounding = 0;
+        for (int k = 0; k < n; k++) if (f.rms[k] > 0) levels[sounding++] = f.rms[k];
+        Arrays.sort(levels, 0, sounding);
+        float usual = sounding > 0 ? levels[(int) (sounding * 0.9)] : 0;
+        List<Onset> kept = new ArrayList<>(onsets.size());
+        float lastPeak = 0;
+        double lastTime = -10;
+        for (Onset o : onsets) {
+            int p = Math.min(n - 1, Math.max(0, o.frame));
+            float loudest = 0;
+            for (int k = p; k <= Math.min(n - 1, p + after); k++) loudest = Math.max(loudest, f.rms[k]);
+            if (loudest < BASS_FLOOR * usual) continue;
+            o.ringing = false;
+            if (!kept.isEmpty()) {
+                float dip = Float.MAX_VALUE;
+                for (int k = Math.max(0, p - before); k <= p; k++) dip = Math.min(dip, f.rms[k]);
+                // A plucked string has already faded by its next pick; this is about a note that
+                // is still at full strength (an 808, a held synth bass).
+                o.ringing = dip >= STILL_FULL * lastPeak;
+                // Right after a hit the bar is higher: a true double hit rises 4 dB at its second
+                // hit (2.6 at the least), the ripple after a single hit 0.6 (2.7 at the most).
+                boolean close = o.time - lastTime < CLOSE_HIT_SEC;
+                if (o.ringing && loudest < (close ? CLOSE_HIT_RISE : RETRIGGER_RISE) * dip) continue;
+                o.rehit = o.ringing;
+            }
+            kept.add(o);
+            lastPeak = loudest;
+            lastTime = o.time;
+        }
+        return kept;
+    }
+
+    /**
+     * A bass note's pitch from the waveform reading ({@link Features#lowPitch}), taken once the
+     * note has settled (a trap 808 starts with a click and drops onto its note over some 80 ms):
+     * the middle of the sure readings from about 0.1 s to a quarter of a second in, stopping at
+     * {@code lastFrame} (the next note). With less room than that, from 50 ms in.
+     *
+     * @return true if the pitch was set from such a reading
+     */
+    private static boolean readBassPitch(Features f, Onset o, int lastFrame) {
+        int n = f.frames();
+        int to = Math.min(Math.min(n - 1, lastFrame), o.frame + (int) Math.round(f.fps * 0.26));
+        float[] heights = new float[32];
+        float[] confs = new float[32];
+        int count = 0;
+        for (int from : new int[] {o.frame + (int) Math.round(f.fps * 0.1), o.frame + (int) Math.round(f.fps * 0.05)}) {
+            count = 0;
+            for (int k = Math.max(0, from); k <= to && count < heights.length; k++) {
+                if (Float.isNaN(f.lowPitch[k]) || f.lowPitchConf[k] < BASS_PITCH_CONF) continue;
+                heights[count] = f.lowPitch[k];
+                confs[count++] = f.lowPitchConf[k];
+            }
+            if (count >= 2) break;
+        }
+        if (count < 2) return false;
+        Arrays.sort(heights, 0, count);
+        Arrays.sort(confs, 0, count);
+        o.height = heights[count / 2];
+        o.conf = confs[count / 2];
+        o.tonal = true;
+        if (o.print == null) {
+            o.print = new float[12];
+            o.print[Math.floorMod(Math.round(o.height), 12)] = 1f;
+        }
+        return true;
+    }
+
+    /**
+     * How far the song's notes sit from A = 440 Hz tuning, in semitones (-0.5 to 0.5): the
+     * average of where each confident pitch falls between two note names, taken on a circle so
+     * that +0.45 and -0.45 count as close together.
+     */
+    static double tuning(List<Onset> onsets) {
+        double x = 0, y = 0;
+        for (Onset o : onsets) {
+            if (!o.tonal || Float.isNaN(o.height)) continue;
+            double angle = 2 * Math.PI * (o.height - Math.round(o.height));
+            x += o.conf * Math.cos(angle);
+            y += o.conf * Math.sin(angle);
+        }
+        if (x == 0 && y == 0) return 0;
+        return Math.atan2(y, x) / (2 * Math.PI);
     }
 
     private static double mean(float[] x) {
@@ -276,6 +436,48 @@ public final class GuitarCharter {
             o.print = print;
             o.tonal = true;
         }
+    }
+
+    /**
+     * Reads a bass note's pitch once it has settled: a trap 808 starts with a click and drops
+     * onto its note, so the reading at the start can be missing or too high. Looks from about
+     * 0.1 s to a quarter of a second in, stopping before {@code lastFrame} (the next start), and
+     * takes the reading when its confidence reaches {@code needed}.
+     *
+     * @return true if the note's pitch was set from the settled reading
+     */
+    private static boolean settledPitch(Features f, Onset o, int lastFrame, float needed) {
+        int n = f.frames();
+        int from = o.frame + 9;
+        int to = Math.min(Math.min(n - 1, lastFrame), o.frame + (int) Math.round(f.fps * 0.23));
+        if (to < from + 1) return false;
+        float[] print = new float[12];
+        float bestWeight = 0;
+        float height = Float.NaN, conf = 0;
+        for (int k = from; k <= to; k++) {
+            float sum = 0;
+            for (int c = 0; c < 12; c++) {
+                float v = f.toneChroma[k * 12 + c];
+                print[c] += v;
+                sum += v;
+            }
+            float w = sum * f.pitchConf[k];
+            if (!Float.isNaN(f.pitch[k]) && w > bestWeight) {
+                bestWeight = w;
+                height = f.pitch[k];
+                conf = f.pitchConf[k];
+            }
+        }
+        double norm = 0;
+        for (float v : print) norm += v * v;
+        norm = Math.sqrt(norm);
+        if (norm <= 1e-6 || conf < needed || Float.isNaN(height)) return false;
+        for (int c = 0; c < 12; c++) print[c] = (float) (print[c] / norm);
+        o.print = print;
+        o.height = height;
+        o.conf = conf;
+        o.tonal = true;
+        return true;
     }
 
     /**
@@ -354,6 +556,10 @@ public final class GuitarCharter {
         double beatSec;
         long origin;
         long measureTicks;
+        /** Measures given to a loop by {@link #lockLoops}. */
+        int loopMeasures;
+        /** Measures linked to the one a cycle before them by {@link #linkCycles}. */
+        int cycleMeasures;
         /** Repeat family of each measure (index = measure number), -1 for none. */
         int[] family;
         int[] familySize;
@@ -363,6 +569,8 @@ public final class GuitarCharter {
         float songLow, songHigh;
         double threshold;
         boolean chords = true;
+        boolean bass;
+        boolean fine;
     }
 
     public static Chart build(Features f, List<Onset> onsets, TempoMap map, double bpm, Options options) {
@@ -376,19 +584,15 @@ public final class GuitarCharter {
         cx.measureTicks = map.measureTicks();
         cx.threshold = options == null ? 1.0 : Math.max(0.3, Math.min(3.0, options.threshold));
         cx.chords = options == null || options.chords;
+        cx.bass = options != null && options.bass;
+        cx.fine = options != null && options.fine;
         summariseGroups(cx, onsets);
         chart.soundGroups = cx.groups;
 
         List<Pick> expert = pickExpert(cx, onsets, chart);
-        // Expert is fretted and spaced first; the easier levels are drawn from what is left.
-        assignFrets(cx, expert, EXPERT);
-        expert = spaceOut(cx, expert, EXPERT);
         for (int d = EASY; d <= EXPERT; d++) {
             List<Pick> picks = d == EXPERT ? expert : reduce(cx, expert, d);
-            if (d != EXPERT) {
-                assignFrets(cx, picks, d);
-                picks = spaceOut(cx, picks, d);
-            }
+            assignFrets(cx, picks, d);
             addSustains(cx, picks, d);
             agreeOnSustains(cx, picks);
             List<Note> notes = new ArrayList<>(picks.size());
@@ -399,7 +603,6 @@ public final class GuitarCharter {
                 if (sustain < TempoMap.RESOLUTION) sustain = 0;
                 notes.add(new Note(p.tick, p.lane, p.lane2, sustain));
             }
-            markHopos(map, notes, d);
             chart.notes.add(notes);
         }
         addStarPower(chart, map, f.duration);
@@ -456,6 +659,42 @@ public final class GuitarCharter {
         return medianConf(members) < cx.chordLine;
     }
 
+    /**
+     * How strong a sound must be for a note at this position. A 32nd-note position (only used on
+     * a steady grid) asks no more than the easier of the two sixteenths either side of it: the
+     * note there is one of those played late or early, and would have been moved onto it.
+     */
+    private static float need(Context cx, long tick, int level) {
+        if (Math.floorMod(tick - cx.origin, 48L) == 0) return LEVEL_NEED[level];
+        return Math.min(LEVEL_NEED[Math.max(1, levelOf(cx, tick - 24))], LEVEL_NEED[Math.max(1, levelOf(cx, tick + 24))]);
+    }
+
+    /**
+     * Keeps notes at least {@code minTicks} apart: where two are closer, the one on the stronger
+     * part of the measure stays (measure start, beat, eighth, sixteenth, 32nd), and between two
+     * of a kind the stronger sound.
+     */
+    private static List<Pick> apart(List<Pick> picks, long minTicks) {
+        List<Pick> order = new ArrayList<>(picks);
+        Collections.sort(order, new Comparator<Pick>() {
+            @Override
+            public int compare(Pick a, Pick b) {
+                int c = Integer.compare(a.tick % 48 != 0 ? 4 : a.level, b.tick % 48 != 0 ? 4 : b.level);
+                if (c != 0) return c;
+                c = Float.compare(b.strength, a.strength);
+                return c != 0 ? c : Long.compare(a.tick, b.tick);
+            }
+        });
+        TreeMap<Long, Pick> kept = new TreeMap<>();
+        for (Pick p : order) {
+            Long before = kept.floorKey(p.tick), after = kept.ceilingKey(p.tick);
+            if (before != null && p.tick - before < minTicks) continue;
+            if (after != null && after - p.tick < minTicks) continue;
+            kept.put(p.tick, p);
+        }
+        return new ArrayList<>(kept.values());
+    }
+
     /** Smallest musical grid (in ticks) whose notes are at least {@code minSec} apart. */
     private static int gridFor(double beatSec, double minSec) {
         int grid = 48;
@@ -479,6 +718,10 @@ public final class GuitarCharter {
     private static List<Pick> pickExpert(Context cx, List<Onset> onsets, Chart chart) {
         TempoMap map = cx.map;
         int grid = Math.min(TempoMap.RESOLUTION, gridFor(cx.beatSec, BASE_MIN_SEC[EXPERT]));
+        // On a steady grid, 32nd-note positions too (down to 45 ms apart); how close two notes
+        // may come is then settled in time, below, and not by the grid.
+        boolean fine = cx.fine && cx.bass && grid == 48 && cx.beatSec / 8 >= FINE_SLOT_MIN_SEC;
+        if (fine) grid = 24;
         int slots = (int) (cx.measureTicks / grid);
 
         TreeMap<Long, Onset> bySlot = new TreeMap<>();
@@ -502,12 +745,14 @@ public final class GuitarCharter {
         int repeated = 0;
         for (int m = 0; m < measures; m++) if (cx.family[m] >= 0 && cx.familySize[cx.family[m]] > 1) repeated++;
         chart.repeatedMeasures = repeated;
+        chart.measureFamily = cx.family.clone();
+        chart.loopMeasures = cx.loopMeasures;
+        chart.cycleMeasures = cx.cycleMeasures;
 
         // Pooled strength of every slot of every family.
         int families = cx.familySize.length;
         float[][] pooled = new float[families][slots];
         float[][] present = new float[families][slots];
-        float[][] pitched = new float[families][slots];
         for (int m = 0; m < measures; m++) {
             int fam = cx.family[m];
             if (fam < 0) continue;
@@ -515,7 +760,6 @@ public final class GuitarCharter {
                 if (grids[m][s] == null) continue;
                 pooled[fam][s] += grids[m][s].strength;
                 present[fam][s] += 1f;
-                if (grids[m][s].tonal) pitched[fam][s] += 1f;
             }
         }
 
@@ -523,7 +767,7 @@ public final class GuitarCharter {
         // Pickup notes before the first full measure stand on their own.
         for (Map.Entry<Long, Onset> e : bySlot.headMap(cx.origin).entrySet()) {
             int level = levelOf(cx, e.getKey());
-            if (e.getValue().strength >= LEVEL_NEED[Math.max(1, level)] * cx.threshold) {
+            if (e.getValue().strength >= need(cx, e.getKey(), Math.max(1, level)) * cx.threshold) {
                 picks.add(new Pick(e.getKey(), e.getValue(), e.getValue().strength, Math.max(1, level)));
             }
         }
@@ -536,15 +780,22 @@ public final class GuitarCharter {
                 long tick = map.measureStart(m) + (long) s * grid;
                 int level = levelOf(cx, tick);
                 float strength = pooled[fam][s] / size;
-                double need = LEVEL_NEED[level] * cx.threshold;
-                // Hi-hats ticking away are rhythm, not something to strum. In a slow song read
-                // at double time their sixteenths land on eighths and even beats, so a slot that
-                // is mostly drums needs more on every level, most of all on sixteenths.
-                if (pitched[fam][s] * 2 < present[fam][s]) need *= level == 3 ? DRUM_SIXTEENTH : DRUM_SLOT;
-                if (strength < need) continue;
-                if (size > 1 && present[fam][s] * 2 < size) continue;
-                picks.add(new Pick(tick, grids[m][s], strength, level));
+                // In a separated bass every note found is the bass, so one that is strong enough
+                // on its own stays even when the other hearings of its measure do not have it
+                // (a fill, a pickup into the next section). In a mix, a note that most repeats
+                // lack is more likely something else bleeding through.
+                Onset own = grids[m][s];
+                float need = (float) (need(cx, tick, level) * cx.threshold);
+                boolean ownNote = cx.bass && own != null && (own.strength >= need || own.rehit);
+                if (!ownNote) {
+                    if (strength < need) continue;
+                    if (size > 1 && present[fam][s] * 2 < size) continue;
+                }
+                picks.add(new Pick(tick, own, ownNote ? Math.max(strength, own.strength) : strength, level));
             }
+        }
+        if (fine) {
+            picks = apart(picks, (long) Math.ceil(FINE_MIN_GAP_SEC / cx.beatSec * TempoMap.RESOLUTION));
         }
         return picks;
     }
@@ -557,6 +808,9 @@ public final class GuitarCharter {
         return w;
     }
 
+    /** Same note motion through the bar (cosine of the sixteenth-by-sixteenth pitch classes) that makes two measures repeats. */
+    static double MOTION_MIN = Double.parseDouble(System.getProperty("yarg.motionMin", "0.80"));
+
     /**
      * Sorts measures into families that share a rhythm and a harmony. Each measure is compared
      * with the first measure of every family so far.
@@ -567,6 +821,11 @@ public final class GuitarCharter {
         int beats = map.beatsPerMeasure;
         float[][] rhythm = new float[measures][slots];
         float[][] harmony = new float[measures][beats * 12];
+        // How the notes move through the measure: the pitch classes of each sixteenth. A riff
+        // looping under the singing keeps this the same bar after bar even when other sounds
+        // leaking into the separated track add stray note starts that change the rhythm grid.
+        int steps = beats * 4;
+        float[][] motion = new float[measures][steps * 12];
         boolean[] empty = new boolean[measures];
         for (int m = 0; m < measures; m++) {
             boolean any = false;
@@ -577,6 +836,15 @@ public final class GuitarCharter {
                 }
             }
             empty[m] = !any;
+            for (int q = 0; q < steps; q++) {
+                long tick = map.measureStart(m) + (long) q * TempoMap.RESOLUTION / 4;
+                int from = f.frameAt(map.tickToTime(tick));
+                int to = f.frameAt(map.tickToTime(tick + TempoMap.RESOLUTION / 4));
+                float[] c = f.chromaBetween(from, Math.max(from + 1, to));
+                float mean = 0;
+                for (float v : c) mean += v / 12f;
+                for (int k = 0; k < 12; k++) motion[m][q * 12 + k] = c[k] - mean;
+            }
             for (int b = 0; b < beats; b++) {
                 long tick = map.measureStart(m) + (long) b * TempoMap.RESOLUTION;
                 int from = f.frameAt(map.tickToTime(tick));
@@ -611,8 +879,14 @@ public final class GuitarCharter {
                     if (a.group == b.group) same++;
                 }
                 boolean sameNotes = shared >= 2 ? same >= 0.75 * shared : h >= 0.92;
-                if (r >= 0.80 && h >= 0.80 && sameNotes && r + h > bestScore) {
-                    bestScore = r + h;
+                double mo = Features.cosine(motion[m], motion[rep]);
+                boolean byOnsets = r >= 0.80 && h >= 0.80 && sameNotes;
+                // Or: the notes move through the bar the same way, sixteenth by sixteenth
+                // (Not for one note at a time: a bass line can move like another and play other notes)
+                boolean byMotion = cx.chords && MOTION_MIN > 0 && mo >= MOTION_MIN && h >= 0.85 && r >= 0.55;
+                double score = r + h + mo;
+                if ((byOnsets || byMotion) && score > bestScore) {
+                    bestScore = score;
                     best = g;
                 }
             }
@@ -627,56 +901,142 @@ public final class GuitarCharter {
         }
         cx.familySize = new int[sizes.size()];
         for (int g = 0; g < cx.familySize.length; g++) cx.familySize[g] = sizes.get(g);
+        // Loops are a guitar or keys thing: a bass line or a sung melody can share a loop's
+        // rhythm and key and still play other notes, which the lock would then chart wrongly
+        // A bass line gets the lock too, on stricter terms (see lockLoops): it can share a loop's
+        // rhythm and key and still play other notes
+        if (cx.chords && PERIOD_MIN > 0) linkCycles(cx, motion, harmony, measures);
+        if (LOOP_PRESENCE > 0 && (cx.chords || BASS_LOCK)) lockLoops(cx, motion, measures, steps);
     }
 
+    static double PERIOD_MIN = Double.parseDouble(System.getProperty("yarg.periodMin", "0.80"));
+
     /**
-     * Keeps notes far enough apart in real time to be playable: where two come closer than the
-     * level allows, the weaker one goes (a note on the beat beats one between beats).
+     * Songs built on two- or four-bar cycles (a chord progression going round, as in most pop):
+     * a measure that sounds like the one two or four measures before it, in how its notes move
+     * and in its harmony, plays the same part. Families are otherwise only compared with their
+     * first measure, which misses a cycle whose measures each drift a little from that first one.
      */
-    private static List<Pick> spaceOut(Context cx, List<Pick> picks, int d) {
-        List<Pick> out = new ArrayList<>(picks.size());
-        for (Pick p : picks) {
-            Pick keep = p;
-            while (keep != null && !out.isEmpty()) {
-                Pick q = out.get(out.size() - 1);
-                double gap = cx.map.tickToTime(keep.tick) - cx.map.tickToTime(q.tick);
-                boolean same = keep.lane == q.lane && keep.lane2 == q.lane2;
-                if (gap >= (same ? SAME_GAP_SEC[d] : MIN_GAP_SEC[d])) break;
-                if (rank(keep) > rank(q)) {
-                    out.remove(out.size() - 1);
-                } else {
-                    keep = null;
+    private static void linkCycles(Context cx, float[][] motion, float[][] harmony, int measures) {
+        int linked = 0;
+        for (int m = 2; m < measures; m++) {
+            for (int length : new int[] {4, 2}) {
+                int back = m - length;
+                if (back < 0 || cx.family[back] < 0 || cx.family[m] == cx.family[back]) continue;
+                double mo = Features.cosine(motion[m], motion[back]);
+                double h = Features.cosine(harmony[m], harmony[back]);
+                if (mo < PERIOD_MIN || h < 0.85) continue;
+                if (cx.family[m] >= 0) cx.familySize[cx.family[m]]--;
+                cx.family[m] = cx.family[back];
+                cx.familySize[cx.family[m]]++;
+                linked++;
+                break;
+            }
+        }
+        cx.cycleMeasures = linked;
+    }
+
+    /** A loop: a family that plays at least this many measures in a row. */
+    static final int LOOP_RUN = 4;
+    /** Share of a loop's notes that must still be heard (among the loudest) for a measure to be that loop. */
+    static double LOOP_PRESENCE = Double.parseDouble(System.getProperty("yarg.loopPresence", "0.6"));
+
+    static int[] LOOP_LENGTHS = java.util.Arrays.stream(System.getProperty("yarg.loopLengths", "1,2,4").split(",")).mapToInt(Integer::parseInt).toArray();
+    static int LOOP_CYCLES = Integer.getInteger("yarg.loopCycles", 5);
+    static double BASS_TOLERANT = Double.parseDouble(System.getProperty("yarg.bassTolerant", "0.6"));
+    static boolean BASS_LOCK = !Boolean.getBoolean("yarg.noBassLock");
+    static double BASS_PRESENCE = Double.parseDouble(System.getProperty("yarg.bassPresence", "0.6"));
+
+    /**
+     * Loop lock. A riff that loops through a song (an R&amp;B guitar or keys figure under the
+     * singing) is heard alone at first, then with other parts on top: the singing leaking into
+     * the separated track, pads, a second guitar. Its measures then stop looking alike and the
+     * chart would turn the one riff into a different pattern every measure. Once a family has
+     * played {@link #LOOP_RUN} measures in a row, any later or earlier measure in which the
+     * riff's notes can still be heard, sixteenth by sixteenth, is counted as that riff.
+     */
+    private static void lockLoops(Context cx, float[][] motion, int measures, int steps) {
+        int families = cx.familySize.length;
+        // Families that play a run of measures in a row
+        // A loop may be one, two or four measures long (A A A A, A B A B, A B C D A B C D): each
+        // measure the same as the one a loop-length before it, for a run of measures
+        boolean[] loop = new boolean[families];
+        for (int length : LOOP_LENGTHS) {
+            int run = 0;
+            for (int m = length; m < measures; m++) {
+                run = cx.family[m] >= 0 && cx.family[m] == cx.family[m - length] ? run + 1 : 0;
+                // Longer loops must come round at least four times: a verse's chord sequence heard twice is not a loop
+                if (run >= (length == 1 ? LOOP_RUN - 1 : LOOP_CYCLES * length)) {
+                    for (int k = 0; k < length; k++) if (cx.family[m - k] >= 0) loop[cx.family[m - k]] = true;
                 }
             }
-            if (keep != null) out.add(keep);
         }
-        return out;
-    }
-
-    private static float rank(Pick p) {
-        float r = p.strength * (p.level == 0 ? 2.0f : p.level == 1 ? 1.6f : p.level == 2 ? 1.25f : 1f);
-        return p.tonal() ? r : r * 0.6f;
-    }
-
-    /**
-     * Decides strum or hammer-on for every note. Only quick moves to a different fret are
-     * hammer-ons; everything else is strummed. Without this, a slow song charted at a slow tempo
-     * turns most of its notes into hammer-ons that trigger early when the next fret is pressed
-     * ahead of time, so the strum that follows counts as a miss.
-     */
-    private static void markHopos(TempoMap map, List<Note> notes, int d) {
-        for (int i = 0; i < notes.size(); i++) {
-            Note n = notes.get(i);
-            n.hopo = false;
-            if (i == 0 || HOPO_SEC[d] <= 0 || n.lane2 >= 0) continue;
-            Note prev = notes.get(i - 1);
-            boolean repeat = prev.lane2 < 0 && prev.lane == n.lane;
-            boolean inChord = prev.lane2 >= 0 && (prev.lane == n.lane || prev.lane2 == n.lane);
-            if (repeat || inChord) continue;
-            if (prev.sustain > 0) continue;
-            double gap = map.tickToTime(n.tick) - map.tickToTime(prev.tick);
-            n.hopo = gap <= HOPO_SEC[d];
+        // A bass line varies its loop with fills, so runs keep breaking. For one-note parts a loop
+        // also counts when, over 16 measures, most are the same as the one a loop-length before.
+        if (!cx.chords && BASS_TOLERANT > 0) {
+            for (int length : new int[] {1, 2}) {
+                for (int from = length; from + 16 <= measures; from++) {
+                    int same = 0;
+                    for (int m = from; m < from + 16; m++) if (cx.family[m] >= 0 && cx.family[m] == cx.family[m - length]) same++;
+                    if (same < BASS_TOLERANT * 16) continue;
+                    for (int m = from; m < from + 16; m++) if (cx.family[m] >= 0 && cx.family[m] == cx.family[m - length]) loop[cx.family[m]] = true;
+                }
+            }
         }
+        // One note at a time (bass): the loop's note must be the loudest thing there, in more of the measure
+        int allowed = cx.chords ? 2 : 0;
+        double need = cx.chords ? LOOP_PRESENCE : Math.max(LOOP_PRESENCE, BASS_PRESENCE);
+        // Each loop's note in each sixteenth: the pitch class that stands out most across its measures
+        int[][] note = new int[families][];
+        boolean[][] strong = new boolean[families][];
+        for (int g = 0; g < families; g++) {
+            if (!loop[g]) continue;
+            float[] sum = new float[steps * 12];
+            for (int m = 0; m < measures; m++) if (cx.family[m] == g) for (int k = 0; k < sum.length; k++) sum[k] += motion[m][k];
+            note[g] = new int[steps];
+            strong[g] = new boolean[steps];
+            float[] peak = new float[steps];
+            for (int q = 0; q < steps; q++) {
+                int best = 0;
+                for (int k = 1; k < 12; k++) if (sum[q * 12 + k] > sum[q * 12 + best]) best = k;
+                note[g][q] = best;
+                peak[q] = sum[q * 12 + best];
+            }
+            float[] sorted = peak.clone();
+            Arrays.sort(sorted);
+            float median = sorted[steps / 2];
+            for (int q = 0; q < steps; q++) strong[g][q] = peak[q] > 0 && peak[q] >= 0.5f * median;
+        }
+        int moved = 0;
+        for (int m = 0; m < measures; m++) {
+            int own = cx.family[m];
+            if (own >= 0 && loop[own]) continue;
+            int best = -1;
+            double bestShare = need;
+            for (int g = 0; g < families; g++) {
+                if (!loop[g]) continue;
+                int heard = 0, count = 0;
+                for (int q = 0; q < steps; q++) {
+                    if (!strong[g][q]) continue;
+                    count++;
+                    float riff = motion[m][q * 12 + note[g][q]];
+                    int louder = 0;
+                    for (int k = 0; k < 12; k++) if (motion[m][q * 12 + k] > riff) louder++;
+                    if (louder <= allowed && riff > 0) heard++;
+                }
+                double share = count == 0 ? 0 : (double) heard / count;
+                if (count >= steps / 4 && share >= bestShare) {
+                    bestShare = share;
+                    best = g;
+                }
+            }
+            if (best < 0) continue;
+            if (own >= 0) cx.familySize[own]--;
+            cx.family[m] = best;
+            cx.familySize[best]++;
+            moved++;
+        }
+        cx.loopMeasures = moved;
     }
 
     /**
@@ -814,7 +1174,46 @@ public final class GuitarCharter {
             if (p.lane >= 0) next = p;
         }
         for (Pick p : picks) if (p.lane < 0) p.lane = lanes / 2;
+        agreeOnFrets(cx, picks, d);
     }
+
+    /**
+     * Measures of one repeat family play the same riff, so they get the same frets: at each
+     * position in the measure, the fret (and chord) most of the family's measures were given.
+     * Without this, each pass of a loop is fretted from its own hearing, and small differences in
+     * how its notes were heard make the same riff look different every time it comes round.
+     */
+    private static void agreeOnFrets(Context cx, List<Pick> picks, int d) {
+        if (!AGREE_ON_FRETS || cx.family == null) return;
+        Map<Long, Map<Long, Integer>> votes = new HashMap<>();
+        for (Pick p : picks) {
+            int m = cx.map.measureOf(p.tick);
+            if (m < 0 || m >= cx.family.length || cx.family[m] < 0 || cx.familySize[cx.family[m]] < 2) continue;
+            long key = ((long) cx.family[m] << 32) | (p.tick - cx.map.measureStart(m));
+            long fret = ((long) (p.lane + 1) << 8) | (p.lane2 + 1);
+            votes.computeIfAbsent(key, k -> new HashMap<>()).merge(fret, 1, Integer::sum);
+        }
+        for (Pick p : picks) {
+            int m = cx.map.measureOf(p.tick);
+            if (m < 0 || m >= cx.family.length || cx.family[m] < 0 || cx.familySize[cx.family[m]] < 2) continue;
+            Map<Long, Integer> v = votes.get(((long) cx.family[m] << 32) | (p.tick - cx.map.measureStart(m)));
+            if (v == null) continue;
+            long best = -1;
+            int bestCount = 0;
+            for (Map.Entry<Long, Integer> e : v.entrySet()) {
+                if (e.getValue() > bestCount || (e.getValue() == bestCount && e.getKey() < best)) {
+                    best = e.getKey();
+                    bestCount = e.getValue();
+                }
+            }
+            if (best < 0) continue;
+            p.lane = (int) (best >> 8) - 1;
+            int second = (int) (best & 0xFF) - 1;
+            p.lane2 = chordAllowed(d, p) ? second : -1;
+        }
+    }
+
+    static boolean AGREE_ON_FRETS = !Boolean.getBoolean("yarg.noFretVote");
 
     private static void copyFret(Pick from, Pick to, int d) {
         to.lane = from.lane;
@@ -1064,14 +1463,21 @@ public final class GuitarCharter {
             for (int k = start; k <= Math.min(n - 1, start + 6); k++) loud = Math.max(loud, f.rms[k]);
             if (counted == 0 || loud <= 1e-5f) continue;
             ref /= counted;
-            if (ref < 0.05) continue;
+            // A separated bass is held by how loud it still is, so how far its pitches stand out
+            // does not matter there (at a low E it can read as almost nothing).
+            if (ref < 0.05 && !cx.bass) continue;
             int endFrame = f.frameAt(cx.map.tickToTime(limit));
             int k = start + 6;
             int weak = 0;
             while (k < endFrame && k < n) {
                 // The note is still there while its pitches stand out from the rest of the
-                // harmony and the music has not dropped to near silence.
-                if (presence(f, k, a, b) < 0.35 * ref || f.rms[k] < 0.08f * loud) {
+                // harmony and the music has not dropped to near silence. A separated bass plays
+                // nothing else, so there it is simply how loud it still is (until 15 dB down):
+                // the pitch reading of a distorted 808 wanders too much to follow.
+                boolean gone = cx.bass
+                        ? f.rms[k] < BASS_HOLD * loud
+                        : presence(f, k, a, b) < 0.35 * ref || f.rms[k] < 0.08f * loud;
+                if (gone) {
                     // A brief dip (a drum hit masking the note) does not end it.
                     if (++weak > 5) break;
                 } else {

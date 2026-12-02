@@ -1,12 +1,15 @@
-import com.clockworkblack.yargconverter.core.LyricsCharter;
+import com.clockworkblack.yargconverter.core.AudioAnalyzer;
 import com.clockworkblack.yargconverter.core.Lrc;
+import com.clockworkblack.yargconverter.core.MidiSong;
 import com.clockworkblack.yargconverter.core.SongMeta;
 import com.clockworkblack.yargconverter.core.SongWriter;
-import com.clockworkblack.yargconverter.core.Syllables;
 import com.clockworkblack.yargconverter.core.TempoMap;
 import com.clockworkblack.yargconverter.core.VocalAnalyzer;
+import com.clockworkblack.yargconverter.core.VocalCharter;
+import com.clockworkblack.yargconverter.core.VoiceSplitter;
 
-import java.io.StringWriter;
+import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -14,14 +17,12 @@ import java.util.Locale;
 import java.util.Random;
 
 /**
- * A synthetic singer with known answers: every syllable's start, end and note is known, the
- * lines are sung by three named singers, one syllable is a run that moves between notes, and
- * one line is rapped. The lyrics file's line times are off by a little, as real ones are.
- * Scores how well the lyrics are placed on the singing and how well the notes are read.
+ * Checks for the singing side of the converter: hearing which note a voice is on, placing the
+ * words of a lyric line where they are sung, telling singing from rap, splitting a song between
+ * two singers, and writing it all into a notes.mid the game reads back intact.
  */
 final class VocalTest {
     private static int failures;
-    private static final boolean DEBUG = System.getenv("VOCAL_DEBUG") != null;
 
     private static void check(boolean ok, String what) {
         if (!ok) {
@@ -30,333 +31,471 @@ final class VocalTest {
         }
     }
 
-    /** One sung syllable as it really is in the audio. */
-    static final class Sung {
-        double start, end;
-        int midi;
-        /** Second note of a run (the syllable moves to it halfway), or -1. */
-        int runTo = -1;
-    }
-
-    static final class Line {
-        String text;
-        String singer;
-        boolean rap;
-        final List<Sung> sung = new ArrayList<>();
-    }
-
     static int run() throws Exception {
         failures = 0;
-        System.out.println("Vocals: synthetic singers, lyrics placed on the singing");
-        song(0.0, false, "lyrics file timed to the song");
-        song(0.45, false, "lyrics file 0.45 s late all through");
-        song(-0.3, true, "rough separation: reverb, leaked drums and keys; lyrics 0.3 s early");
-        paced();
+        hearingNotes();
+        sungAndRapped(44100, 11);
+        sungAndRapped(48000, 12);
+        heldWords();
+        withoutTheVoice();
+        marksAndArtists();
+        voicesToldApart();
+        wholeSong();
         return failures;
     }
 
-    private static final String[] TEXT = {
-            "Say my name say my name", "When no one is around you", "Say baby I love you",
-            "If you aint running game", "Hold me closer tonight", "Everybody wanted something",
-            "Folded all my letters", "Never let it go now", "Tell me what you really want",
-            "Little by little we come together"};
-
-    /** The synthetic singers: their audio, the true answers, and a lyrics file for them. */
-    static final class Singers {
-        final int sr = 44100;
-        final List<Line> lines = new ArrayList<>();
-        final String[] names = {"Beyonce", "Kelly", "Michelle"};
-        float[] voice;
-        double duration;
-        String lrc;
+    public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("write")) {
+            writeForTheGame(new File(args[1]));
+            return;
+        }
+        int f = run();
+        System.out.println(f == 0 ? "All vocal checks passed" : "FAILED: " + f + " vocal check(s)");
+        if (f > 0) System.exit(1);
     }
 
-    static Singers singers(double lrcLate, boolean rough, double startAt) {
-        Singers out = new Singers();
-        int sr = out.sr;
-        Random rnd = new Random(11);
-        List<Line> lines = out.lines;
-        String[] singers = out.names;
-        double t = startAt;
-        int[] scale = {57, 59, 60, 62, 64, 65, 67, 69, 71, 72};
-        for (int i = 0; i < TEXT.length + 1; i++) {
-            Line l = new Line();
-            l.rap = i == 5;
-            l.text = l.rap ? "I got the money and the time so tell me what you want from me right now" : TEXT[i % TEXT.length];
-            l.singer = i % 4 == 3 ? null : singers[i % 3];
-            int deg = rnd.nextInt(5) + 2;
-            List<String> syl = new ArrayList<>();
-            for (String w : l.text.split(" ")) syl.addAll(Syllables.split(w));
-            for (int s = 0; s < syl.size(); s++) {
-                Sung y = new Sung();
-                double len = l.rap ? 0.13 : (s == syl.size() - 1 ? 0.9 : 0.22 + 0.25 * rnd.nextDouble());
-                y.start = t;
-                y.end = t + len;
-                deg = Math.max(0, Math.min(scale.length - 1, deg + rnd.nextInt(5) - 2));
-                y.midi = l.rap ? 55 : scale[deg];
-                // The last syllable of every other line is a run up to another note.
-                if (!l.rap && s == syl.size() - 1 && i % 2 == 0) y.runTo = y.midi + (deg < 6 ? 3 : -4);
-                l.sung.add(y);
-                t = y.end + (l.rap ? 0.03 : 0.06);
-            }
-            lines.add(l);
-            t += 1.0 + rnd.nextDouble() * 1.5;
-        }
-        double duration = t + 3.0;
-        float[] voice = new float[(int) (duration * sr)];
-        for (Line l : lines) for (Sung y : l.sung) sing(voice, sr, y, rnd);
-        if (rough) roughen(voice, sr, rnd);
-
-        // The lyrics file: each line stamped a little off where it starts (as hand-timed
-        // files are), headers naming the singer.
-        StringBuilder lrc = new StringBuilder();
-        for (Line l : lines) {
-            lrc.append(l.singer == null ? "[Chorus: All]" : "[Verse: " + l.singer + "]").append('\n');
-            double stamp = l.sung.get(0).start + lrcLate + (rnd.nextDouble() * 0.3 - 0.2);
-            lrc.append(Lrc.stamp(stamp)).append(l.text).append('\n');
-        }
-        out.voice = voice;
-        out.duration = duration;
-        out.lrc = lrc.toString();
-        return out;
+    static VocalAnalyzer.Voice listen(float[] audio, int sampleRate) {
+        VocalAnalyzer an = new VocalAnalyzer(sampleRate);
+        for (int i = 0; i < audio.length; i += 3000) an.feed(audio, i, Math.min(3000, audio.length - i));
+        return an.finish();
     }
 
-    private static void song(double lrcLate, boolean rough, String what) throws Exception {
-        System.out.println("  " + what);
-        Singers sg = singers(lrcLate, rough, 2.0);
-        int sr = sg.sr;
-        List<Line> lines = sg.lines;
-        String[] singers = sg.names;
-        float[] voice = sg.voice;
-        double duration = sg.duration;
-        String lrc = sg.lrc;
-        List<Lrc.Line> parsed = Lrc.parse(lrc);
-        check(parsed.size() == lines.size(), "every line parsed");
-
-        VocalAnalyzer an = new VocalAnalyzer(sr);
-        for (int i = 0; i < voice.length; i += 4096) an.feed(voice, i, Math.min(4096, voice.length - i));
-        VocalAnalyzer.Track track = an.finish();
-        TempoMap map = steadyMap(120, duration);
-        LyricsCharter.Result r = LyricsCharter.build(parsed, map, duration, track);
-
-        check(r.phrases.size() == lines.size(), "one phrase per line (" + r.phrases.size() + ")");
-        check(Math.abs(r.shift + lrcLate) < 0.12, "lyrics file shift found: " + r.shift);
-        check(r.linesOnVoice == lines.size(), "every line placed on the singing (" + r.linesOnVoice + ")");
-        check(r.vocalists.equals(Arrays.asList(singers)), "singers " + r.vocalists);
-
-        List<Double> startErr = new ArrayList<>();
-        int pitchRight = 0, pitchCount = 0, runs = 0, runsFound = 0, endsClose = 0, runOn = 0;
-        for (int i = 0; i < Math.min(lines.size(), r.phrases.size()); i++) {
-            Line l = lines.get(i);
-            LyricsCharter.Phrase p = r.phrases.get(i);
-            check(l.singer == null ? p.singers.isEmpty() : p.singers.equals(java.util.Collections.singletonList(l.singer)),
-                    "line " + i + " sung by " + l.singer + ": " + p.singers);
-            List<LyricsCharter.Note> heads = new ArrayList<>();
-            for (LyricsCharter.Note n : p.notes) if (!n.slide) heads.add(n);
-            check(heads.size() == l.sung.size(), "line " + i + ": a note per syllable (" + heads.size() + " for " + l.sung.size() + ")");
-            if (l.rap) {
-                boolean spoken = true;
-                for (LyricsCharter.Note n : p.notes) spoken &= n.pitch < 0;
-                check(spoken, "rapped line is spoken notes");
-            }
-            for (int s = 0; s < Math.min(heads.size(), l.sung.size()); s++) {
-                Sung y = l.sung.get(s);
-                LyricsCharter.Note n = heads.get(s);
-                if (DEBUG) System.out.printf(Locale.US, "      %d.%d %-8s true %.3f-%.3f %d%s  got %.3f-%.3f %d%n", i, s, n.text, y.start, y.end, y.midi,
-                        y.runTo >= 0 ? ">" + y.runTo : "", map.tickToTime(n.tick), map.tickToTime(n.end), n.pitch);
-                startErr.add(Math.abs(map.tickToTime(n.tick) - y.start));
-                if (!l.rap) {
-                    pitchCount++;
-                    if (n.pitch >= 0 && Math.abs(n.pitch - y.midi) <= 1) pitchRight++;
-                }
-                if (y.runTo >= 0) {
-                    runs++;
-                    int at = p.notes.indexOf(n);
-                    if (at + 1 < p.notes.size() && p.notes.get(at + 1).slide && Math.abs(p.notes.get(at + 1).pitch - y.runTo) <= 1) runsFound++;
+    /** Steady notes across the range of the human voice must be heard as the right note. */
+    private static void hearingNotes() {
+        System.out.println("Hearing which note a voice is on");
+        int[] rates = {44100, 48000, 22050};
+        int[] notes = {38, 45, 52, 57, 60, 64, 69, 76, 81, 84};
+        double worst = 0;
+        for (int sr : rates) {
+            float[] x = new float[sr * notes.length];
+            for (int k = 0; k < notes.length; k++) {
+                double hz = 440.0 * Math.pow(2, (notes[k] - 69) / 12.0);
+                for (int i = (int) (0.1 * sr); i < (int) (0.8 * sr); i++) {
+                    double ph = 2 * Math.PI * hz * i / sr;
+                    x[k * sr + i] = (float) (0.2 * (Math.sin(ph) + 0.5 * Math.sin(2 * ph) + 0.3 * Math.sin(3 * ph) + 0.2 * Math.sin(4 * ph)));
                 }
             }
-            double trueEnd = l.sung.get(l.sung.size() - 1).end;
-            double end = map.tickToTime(p.end);
-            if (Math.abs(end - trueEnd) <= 0.2) endsClose++;
-            if (end > trueEnd + 0.3) runOn++;
-        }
-        double[] e = new double[startErr.size()];
-        for (int i = 0; i < e.length; i++) e[i] = startErr.get(i);
-        Arrays.sort(e);
-        int within = 0;
-        for (double v : e) if (v <= 0.08) within++;
-        System.out.printf(Locale.US, "    syllable starts: median error %.0f ms, %d%% within 80 ms; line ends within 0.2 s: %d of %d; lines running on: %d%n",
-                e[e.length / 2] * 1000, 100 * within / e.length, endsClose, r.phrases.size(), runOn);
-        System.out.printf(Locale.US, "    notes within a semitone: %d%%; runs found: %d of %d; spoken notes %d, sung %d%n",
-                100 * pitchRight / Math.max(1, pitchCount), runsFound, runs, r.spokenNotes, r.pitchedNotes);
-        check(e[e.length / 2] <= (rough ? 0.06 : 0.04), "syllables start on the singing (median)");
-        check(within >= (rough ? 0.8 : 0.9) * e.length, "most syllables within 80 ms");
-        check(runOn == 0, "no line runs on after its singing ends");
-        check(endsClose >= 0.8 * r.phrases.size(), "lines end where the singing ends");
-        check(pitchRight >= (rough ? 0.85 : 0.95) * pitchCount, "sung notes read right");
-        check(runsFound >= 0.6 * runs, "runs become slides");
-
-        // Written out: vocals, three harmony parts, and the file that says who sings what.
-        SongWriter.Result song = new SongWriter.Result();
-        song.tempo = map;
-        song.duration = duration;
-        song.vocals = r;
-        song.chart = emptyChart();
-        java.io.ByteArrayOutputStream mid = new java.io.ByteArrayOutputStream();
-        SongWriter.writeMidi(mid, new SongMeta(), song);
-        MidiCheck mc = MidiCheck.of(mid.toByteArray());
-        for (String pr : mc.problems.subList(0, Math.min(10, mc.problems.size()))) check(false, "notes.mid: " + pr);
-        check(mc.notesPerTrack.containsKey("HARM1") && mc.notesPerTrack.containsKey("HARM3") && !mc.notesPerTrack.containsKey("HARM4"),
-                "three singers make three harmony parts: " + mc.notesPerTrack.keySet());
-        if (mc.vocals.containsKey("HARM2")) {
-            int kelly = 0;
-            for (LyricsCharter.Phrase p : r.phrases) if (p.singers.isEmpty() || p.singers.contains("Kelly")) kelly += p.notes.size();
-            check(mc.vocals.get("HARM2").size() == kelly, "Kelly's part has her lines and everyone's (" + mc.vocals.get("HARM2").size() + " of " + kelly + ")");
-            check(mc.phrases.get("HARM2").size() == r.phrases.size(), "every harmony part marks every line");
-        }
-        StringWriter vw = new StringWriter();
-        SongWriter.writeVocalists(vw, r);
-        String v = vw.toString();
-        check(v.contains("name 1 = Beyonce") && v.contains("name 3 = Michelle"), "vocalists file names the singers");
-        check(v.contains("phrase = " + r.phrases.get(0).start + " " + r.phrases.get(0).end + " 1\n"), "vocalists file lists the phrases");
-        check(v.contains(" all\n"), "lines for everyone are marked all");
-    }
-
-    /**
-     * Writes a song folder the way the app does (the slow R&B band, three singers over it) plus
-     * expected.txt with what the game should find in it. tests/VocalsTests loads it with the
-     * game's own chart reader.
-     */
-    static void writeSample(java.io.File dir) throws Exception {
-        SynthBand band = SynthBand.rnb(44100, 138.0, 9);
-        Singers sg = singers(0.0, false, 3.0);
-        float[] mix = band.audio.clone();
-        for (int i = 0; i < Math.min(mix.length, sg.voice.length); i++) mix[i] += 0.8f * sg.voice[i];
-        com.clockworkblack.yargconverter.core.AudioAnalyzer an = new com.clockworkblack.yargconverter.core.AudioAnalyzer(band.sampleRate);
-        for (int i = 0; i < mix.length; i += 4096) an.feed(mix, i, Math.min(4096, mix.length - i));
-        VocalAnalyzer va = new VocalAnalyzer(sg.sr);
-        for (int i = 0; i < sg.voice.length; i += 4096) va.feed(sg.voice, i, Math.min(4096, sg.voice.length - i));
-        SongWriter.Stems stems = new SongWriter.Stems();
-        stems.vocals = va.finish();
-        SongWriter.Result r = SongWriter.analyze(an.finish(), Lrc.parse(sg.lrc), null, stems);
-        SongMeta meta = new SongMeta();
-        meta.title = "Sing As Sample";
-        meta.artist = "Synthetic Trio";
-        if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
-        SongWriter.writeFolder(dir, meta, r);
-
-        StringBuilder e = new StringBuilder();
-        e.append("phrases ").append(r.vocals.phrases.size()).append('\n');
-        int notes = 0, spoken = 0, slides = 0;
-        for (LyricsCharter.Phrase p : r.vocals.phrases) {
-            for (LyricsCharter.Note n : p.notes) {
-                notes++;
-                if (n.pitch < 0) spoken++;
-                if (n.slide) slides++;
+            VocalAnalyzer.Voice v = listen(x, sr);
+            check(Math.abs(v.fps - 100) < 2, "about 100 frames a second (" + v.fps + ")");
+            for (int k = 0; k < notes.length; k++) {
+                int a = v.frameAt(k + 0.25), b = v.frameAt(k + 0.65);
+                float[] heard = new float[b - a];
+                int n = 0;
+                for (int f = a; f < b; f++) if (!Float.isNaN(v.midi[f])) heard[n++] = v.midi[f];
+                check(n >= (b - a) * 0.9, "note " + notes[k] + " at " + sr + " Hz is heard as a note (" + n + " of " + (b - a) + " frames)");
+                if (n == 0) continue;
+                Arrays.sort(heard, 0, n);
+                double error = Math.abs(heard[n / 2] - notes[k]);
+                worst = Math.max(worst, error);
+                check(error < 0.2, "note " + notes[k] + " at " + sr + " Hz heard as " + heard[n / 2]);
+                // Between notes there is silence: nothing should be heard there.
+                int quiet = v.frameAt(k + 0.95);
+                check(Float.isNaN(v.midi[quiet]), "silence after note " + notes[k] + " is not a note");
             }
         }
-        e.append("notes ").append(notes).append('\n');
-        e.append("spoken ").append(spoken).append('\n');
-        e.append("slides ").append(slides).append('\n');
-        for (int k = 1; k <= r.vocals.vocalists.size(); k++) {
-            String who = r.vocals.vocalists.get(k - 1);
-            int phrases = 0, own = 0;
-            for (LyricsCharter.Phrase p : r.vocals.phrases) {
-                if (p.singers.isEmpty() || p.singers.contains(who)) {
-                    phrases++;
-                    own += p.notes.size();
-                }
-            }
-            e.append("singer ").append(k).append(' ').append(phrases).append(' ').append(own).append(' ').append(who).append('\n');
-        }
-        int hopos = 0;
-        for (com.clockworkblack.yargconverter.core.GuitarCharter.Note n : r.chart.notes.get(3)) if (n.hopo) hopos++;
-        e.append("expert ").append(r.chart.notes.get(3).size()).append(' ').append(hopos).append('\n');
-        java.nio.file.Files.write(new java.io.File(dir, "expected.txt").toPath(), e.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        System.out.print(e);
+        System.out.printf(Locale.US, "  worst error %.2f of a semitone%n", worst);
+
+        // Hiss on its own is not a note.
+        Random rnd = new Random(5);
+        float[] noise = new float[44100 * 3];
+        for (int i = 0; i < noise.length; i++) noise[i] = (float) (0.2 * (rnd.nextDouble() * 2 - 1));
+        VocalAnalyzer.Voice v = listen(noise, 44100);
+        int notesHeard = 0;
+        for (float m : v.midi) if (!Float.isNaN(m)) notesHeard++;
+        check(notesHeard < v.frames() * 0.05, "noise is not heard as notes (" + notesHeard + " of " + v.frames() + " frames)");
     }
 
-    /** No separated vocals: lines are paced, spoken, never past the next line or the song's end. */
-    private static void paced() {
-        System.out.println("  no separated vocals (paced lyrics)");
-        double duration = 30;
-        TempoMap map = steadyMap(100, duration);
-        List<Lrc.Line> lrc = Lrc.parse("[00:02.00]Say my name say my name\n[00:03.20]Quick one\n[00:06.00]A line with time to breathe\n"
-                + "[00:28.80]Too close to the end\n[00:31.00]After the song");
-        LyricsCharter.Result r = LyricsCharter.build(lrc, map, duration);
-        check(r.phrases.size() == 4 && r.linesPastEnd == 1, "line after the end dropped (" + r.phrases.size() + ", " + r.linesPastEnd + ")");
-        if (r.phrases.size() < 4) return;
-        double end0 = map.tickToTime(r.phrases.get(0).end);
-        check(end0 <= 3.2 - 0.1, "squeezed line stops before the next: " + end0);
-        double end2 = map.tickToTime(r.phrases.get(2).end), start2 = map.tickToTime(r.phrases.get(2).start);
-        int syl = 0;
-        for (LyricsCharter.Note n : r.phrases.get(2).notes) if (!n.slide) syl++;
-        double perSyl = (end2 - start2) / syl;
-        System.out.printf(Locale.US, "    unhurried line: %.2f s per syllable%n", perSyl);
-        check(perSyl >= 0.35 && perSyl <= 0.5, "paced at a singing speed, not racing (" + perSyl + ")");
-        check(map.tickToTime(r.phrases.get(3).end) <= duration - 0.05, "last line ends before the song does");
-        for (LyricsCharter.Phrase p : r.phrases) for (LyricsCharter.Note n : p.notes) check(n.pitch < 0, "paced notes are spoken");
-    }
-
-    static TempoMap steadyMap(double bpm, double duration) {
-        int n = (int) (duration * bpm / 60) + 4;
-        double[] beats = new double[n];
-        for (int i = 0; i < n; i++) beats[i] = i * 60.0 / bpm;
+    private static TempoMap steadyMap(double seconds, double bpm) {
+        int count = (int) (seconds * bpm / 60) + 8;
+        double[] beats = new double[count];
+        for (int i = 0; i < count; i++) beats[i] = i * 60.0 / bpm;
         return TempoMap.fromBeats(beats, 0, 4);
     }
 
-    private static com.clockworkblack.yargconverter.core.GuitarCharter.Chart emptyChart() {
-        com.clockworkblack.yargconverter.core.GuitarCharter.Chart c = new com.clockworkblack.yargconverter.core.GuitarCharter.Chart();
-        for (int d = 0; d < 4; d++) c.notes.add(new ArrayList<com.clockworkblack.yargconverter.core.GuitarCharter.Note>());
-        return c;
+    private static List<Lrc.Line> lyricFile(SynthVoice song, boolean marked) {
+        StringBuilder sb = new StringBuilder();
+        for (SynthVoice.Line l : song.lines) {
+            sb.append(Lrc.stamp(l.stamp)).append(marked ? Lrc.mark(l.voice == 0 ? Lrc.FIRST : Lrc.SECOND) : "").append(l.text()).append('\n');
+        }
+        return Lrc.parse(sb.toString());
+    }
+
+    /** Phrases of one lyric line, in order. */
+    private static List<VocalCharter.Note> notesOfLine(VocalCharter.Chart chart, int line, boolean[] spoken) {
+        List<VocalCharter.Note> out = new ArrayList<>();
+        for (VocalCharter.Phrase p : chart.phrases) {
+            if (p.line != line) continue;
+            spoken[0] = p.spoken;
+            out.addAll(p.notes);
+        }
+        return out;
+    }
+
+    private static boolean sameNote(int a, int b) {
+        int d = Math.floorMod(a - b, 12);
+        return d <= 1 || d >= 11;
+    }
+
+    /** Sung lines get the notes that were sung; rapped lines become talkies; words land on the beat they are said. */
+    private static void sungAndRapped(int sampleRate, long seed) {
+        System.out.println("Sung and rapped lines, " + sampleRate + " Hz");
+        SynthVoice song = new SynthVoice(sampleRate, "SSRRssrrSRsrSSRr", seed);
+        VocalAnalyzer.Voice voice = listen(song.audio, sampleRate);
+        TempoMap map = steadyMap(song.duration, 96);
+        VocalCharter.Chart chart = VocalCharter.build(lyricFile(song, false), map, song.duration, voice);
+
+        check(chart.heard, "the voice was used");
+        check(chart.lines == song.lines.size(), "every line charted (" + chart.lines + " of " + song.lines.size() + ")");
+        int kindRight = 0, sungWords = 0, noteRight = 0, words = 0, sungOnTime = 0, rapWords = 0, rapOnTime = 0, lineOnTime = 0;
+        double worstLine = 0;
+        for (int i = 0; i < song.lines.size(); i++) {
+            SynthVoice.Line truth = song.lines.get(i);
+            boolean[] spoken = new boolean[1];
+            List<VocalCharter.Note> notes = notesOfLine(chart, i, spoken);
+            if (notes.isEmpty()) continue;
+            if (spoken[0] != truth.sung) kindRight++;
+            double lineError = Math.abs(map.tickToTime(notes.get(0).tick) - truth.start);
+            worstLine = Math.max(worstLine, lineError);
+            if (lineError < 0.06) lineOnTime++;
+            int k = 0;
+            for (VocalCharter.Note n : notes) {
+                if (n.slide || k >= truth.words.size()) continue;
+                SynthVoice.Word w = truth.words.get(k++);
+                check(n.text.equals(w.text), "word order kept: " + n.text + " / " + w.text);
+                double error = Math.abs(map.tickToTime(n.tick) - w.start);
+                words++;
+                if (truth.sung) {
+                    sungWords++;
+                    if (error < 0.08) sungOnTime++;
+                    if (!n.spoken && sameNote(n.pitch, w.midi)) noteRight++;
+                    check(n.pitch >= VocalCharter.MIN_PITCH && n.pitch <= VocalCharter.MAX_PITCH, "note in range");
+                } else {
+                    rapWords++;
+                    if (error < 0.08) rapOnTime++;
+                }
+            }
+            check(k == truth.words.size(), "line " + i + " has all its words (" + k + " of " + truth.words.size() + ")");
+        }
+        System.out.printf(Locale.US, "  sung or rapped told apart on %d of %d lines; lines start on time: %d (worst %.0f ms)%n",
+                kindRight, song.lines.size(), lineOnTime, worstLine * 1000);
+        System.out.printf(Locale.US, "  sung words: right note %d%%, on time %d%%; rapped words on time %d%%%n",
+                100 * noteRight / Math.max(1, sungWords), 100 * sungOnTime / Math.max(1, sungWords), 100 * rapOnTime / Math.max(1, rapWords));
+        check(kindRight == song.lines.size(), "every line recognised as sung or rapped");
+        check(lineOnTime >= song.lines.size() - 1, "lines start where they are sung");
+        check(noteRight >= 0.9 * sungWords, "sung words get the right note");
+        check(sungOnTime >= 0.85 * sungWords, "sung words start on time");
+        check(rapOnTime >= 0.6 * rapWords, "rapped words start close to on time");
+        check(chart.sungLines + chart.spokenLines == chart.lines, "line counts add up");
+        structure(chart, "sung and rapped");
+    }
+
+    /** A long held word that moves to another note gets a joined-on note there. */
+    private static void heldWords() {
+        System.out.println("Held words that change note");
+        SynthVoice song = new SynthVoice(44100, "LLLL", 21);
+        VocalAnalyzer.Voice voice = listen(song.audio, 44100);
+        TempoMap map = steadyMap(song.duration, 110);
+        VocalCharter.Chart chart = VocalCharter.build(lyricFile(song, false), map, song.duration, voice);
+        int words = 0, followed = 0, rightNote = 0, firstRight = 0;
+        for (int i = 0; i < song.lines.size(); i++) {
+            boolean[] spoken = new boolean[1];
+            List<VocalCharter.Note> notes = notesOfLine(chart, i, spoken);
+            check(!spoken[0], "held line " + i + " counts as sung");
+            int k = -1;
+            for (int j = 0; j < notes.size(); j++) {
+                VocalCharter.Note n = notes.get(j);
+                if (!n.slide) {
+                    k++;
+                    words++;
+                    if (k < song.lines.get(i).words.size() && sameNote(n.pitch, song.lines.get(i).words.get(k).midi)) firstRight++;
+                    if (j + 1 < notes.size() && notes.get(j + 1).slide) {
+                        followed++;
+                        if (k < song.lines.get(i).words.size() && sameNote(notes.get(j + 1).pitch, song.lines.get(i).words.get(k).midi2)) rightNote++;
+                    }
+                } else {
+                    check(n.text.isEmpty(), "a joined-on note carries no new word");
+                }
+            }
+        }
+        System.out.printf(Locale.US, "  %d held words: first note right on %d, move to the second note found on %d, right on %d%n", words, firstRight, followed, rightNote);
+        check(firstRight >= 0.8 * words, "held words open on the right note");
+        check(followed >= 0.7 * words, "moves to a second note are found");
+        check(rightNote >= 0.8 * followed, "the second note is the right one");
+        structure(chart, "held words");
+    }
+
+    /** Without the separated voice every line is a talkie, spread at speaking pace, and long lines are cut up. */
+    private static void withoutTheVoice() {
+        System.out.println("Lyrics without the separated voice");
+        List<Lrc.Line> lines = Lrc.parse("[00:05.00]Hello there world\n[00:08.50]Second line \"quoted\" well-\n[00:12.00]\n"
+                + "[00:20.00]one two three four five six seven eight nine ten eleven twelve thirteen fourteen\n[00:21.00]squeezed in right behind\n[05:00.00]past the end");
+        TempoMap map = steadyMap(60, 120);
+        VocalCharter.Chart chart = VocalCharter.build(lines, map, 60, null);
+        check(!chart.heard, "no voice, so nothing was heard");
+        VocalCharter.Chart noted = VocalCharter.build(Lrc.parse("[00:02.00]real words here\n[00:05.00][Chorus x 2]\n[00:08.00](Instrumental)"), map, 60, null);
+        check(noted.lines == 1, "notes to the reader like [Chorus x 2] are not sung (" + noted.lines + " lines)");
+        VocalCharter.Delivery border = new VocalCharter.Delivery();
+        border.held = 0.24;
+        check(VocalCharter.judgeSung(border, true) && !VocalCharter.judgeSung(border, false), "a borderline line follows the song");
+        border.held = 0.05;
+        check(!VocalCharter.judgeSung(border, true), "a clearly rapped line stays rapped in a sung song");
+        List<Lrc.Line> chorus = Lrc.parse("[00:01]same words here\n[00:05]same words here\n[00:09]same words here\n[00:13]other");
+        int[] verdicts = {1, 2, 2, 0};
+        check(!VocalCharter.twinVerdict(chorus, verdicts, 0, true), "a repeated line goes with most of its clear repeats");
+        check(VocalCharter.twinVerdict(chorus, new int[] {0, 1, 0, 0}, 0, false), "a borderline line follows its clearly sung repeat");
+        check(VocalCharter.twinVerdict(chorus, verdicts, 3, true), "a line with no repeats follows the song");
+        border.held = 0.5;
+        check(VocalCharter.judgeSung(border, false), "a clearly sung line stays sung in a rap song");
+        check(chart.lines == 4, "four lines charted, the one after the end of the song dropped (" + chart.lines + ")");
+        check(chart.spokenLines == 4 && chart.sungLines == 0, "all talkies");
+        check(chart.phrases.size() == 5, "the fourteen-word line is cut in two (" + chart.phrases.size() + " phrases)");
+        for (VocalCharter.Phrase p : chart.phrases) {
+            check(p.notes.size() <= 9, "no phrase over nine words");
+            for (VocalCharter.Note n : p.notes) check(n.spoken && !n.text.isEmpty(), "talkie with a word");
+        }
+        check(chart.phrases.get(1).notes.get(3).text.equals("well="), "a trailing hyphen is kept as a literal hyphen: " + chart.phrases.get(1).notes.get(3).text);
+        check(Math.abs(map.tickToTime(chart.phrases.get(0).notes.get(0).tick) - 5.0) < 0.02, "first word on its time stamp");
+        structure(chart, "without the voice");
+        check(VocalCharter.build(null, map, 60, null).phrases.isEmpty(), "no lyrics, no phrases");
+        check(VocalCharter.words("[Intro] $hid^ wo#rd# a+ %").toString().equals("[Intro, hid, wo#rd, a]"), "control characters stripped: " + VocalCharter.words("[Intro] $hid^ wo#rd# a+ %"));
+    }
+
+    /** Rules every vocal chart has to obey for the game to load it. */
+    static void structure(VocalCharter.Chart chart, String name) {
+        long previousEnd = 0;
+        for (VocalCharter.Phrase p : chart.phrases) {
+            check(p.tick >= previousEnd, name + ": phrases in order and apart");
+            check(!p.notes.isEmpty(), name + ": no empty phrases");
+            long at = p.tick;
+            for (VocalCharter.Note n : p.notes) {
+                check(n.tick > at || (n.tick > p.tick && n == p.notes.get(0)), name + ": notes move forward");
+                check(n.tick > p.tick, name + ": the phrase opens before its first word");
+                check(n.length >= 1, name + ": notes have length");
+                at = n.tick + n.length - 1;
+                check(n.slide == n.text.isEmpty(), name + ": only joined-on notes are wordless");
+            }
+            VocalCharter.Note last = p.notes.get(p.notes.size() - 1);
+            check(last.tick + last.length < p.tick + p.length, name + ": the phrase closes after its last word");
+            check(!p.notes.get(0).slide, name + ": a phrase starts with a word");
+            previousEnd = p.tick + p.length;
+        }
+    }
+
+    private static void marksAndArtists() {
+        System.out.println("Singer marks and artist names");
+        List<Lrc.Line> l = Lrc.parse("[00:01.00]v1: First artist\n[00:02.00]v2: Second artist\n[00:03.00]vb: Both of them\n[00:04.00]Nobody marked\n[00:05.00]F: Old style mark\n[00:06.00]V 2 : spaced out\n[00:07.00]very: not a mark");
+        check(l.size() == 7, "seven lines");
+        if (l.size() == 7) {
+            check(l.get(0).singer == Lrc.FIRST && l.get(0).text.equals("First artist"), "v1 mark");
+            check(l.get(1).singer == Lrc.SECOND && l.get(1).text.equals("Second artist"), "v2 mark");
+            check(l.get(2).singer == Lrc.BOTH && l.get(2).text.equals("Both of them"), "vb mark");
+            check(l.get(3).singer == Lrc.UNMARKED, "unmarked line");
+            check(l.get(4).singer == Lrc.SECOND && l.get(4).text.equals("Old style mark"), "F: mark");
+            check(l.get(5).singer == Lrc.SECOND && l.get(5).text.equals("spaced out"), "spaced mark: " + l.get(5).singer + " '" + l.get(5).text + "'");
+            check(l.get(6).singer == Lrc.UNMARKED && l.get(6).text.equals("very: not a mark"), "a word with a colon is not a mark");
+        }
+        String again = Lrc.format(l);
+        List<Lrc.Line> l2 = Lrc.parse(again);
+        boolean same = l2.size() == l.size();
+        for (int i = 0; same && i < l.size(); i++) same = l2.get(i).singer == l.get(i).singer && l2.get(i).text.equals(l.get(i).text);
+        check(same, "marks survive being written out and read back");
+
+        check(Lrc.artists("Don Toliver feat. Travis Scott", "No Pole").toString().equals("[Don Toliver, Travis Scott]"), "feat.: " + Lrc.artists("Don Toliver feat. Travis Scott", "No Pole"));
+        check(Lrc.artists("Don Toliver & Travis Scott", "").toString().equals("[Don Toliver, Travis Scott]"), "ampersand");
+        check(Lrc.artists("Drake", "Sicko Mode (feat. Swae Lee)").toString().equals("[Drake, Swae Lee]"), "feat. in the title: " + Lrc.artists("Drake", "Sicko Mode (feat. Swae Lee)"));
+        check(Lrc.artists("Don Toliver", "No Pole").toString().equals("[Don Toliver]"), "one artist");
+        check(Lrc.artists("A ft. B, C", "").toString().equals("[A, B & C]"), "two parts at most, the guests together: " + Lrc.artists("A ft. B, C", ""));
+        check(Lrc.artists("", null).isEmpty(), "no artist");
+        check(Lrc.artists("Max x Lexi", "").toString().equals("[Max, Lexi]") && Lrc.artists("Maxx", "").size() == 1, "an x between names, not inside one");
+
+        List<String> plain = Lrc.plainLines("[Intro]\nla la\n[Verse 1: Travis Scott]\nline one\nline two\n[Chorus: Don Toliver & Travis Scott]\nhook\n[Verse 2: Don Toliver]\nmine\n[Bridge]\nwhose\nv2: typed mark",
+                Arrays.asList("Don Toliver", "Travis Scott"));
+        check(plain.toString().equals("[la la, v2: line one, v2: line two, vb: hook, v1: mine, whose, v2: typed mark]"), "headers name the singer: " + plain);
+    }
+
+    /** Two different voices trading verses are told apart; one voice alone is not split in two. */
+    private static void voicesToldApart() {
+        System.out.println("Telling two singers apart by voice");
+        String[] plans = {"SSSSssssRRRRrrrrSSss", "RRRsssRRRRssRRRss", "ssssSSRRssssSSRR"};
+        long seed = 40;
+        for (String plan : plans) {
+            SynthVoice song = new SynthVoice(44100, plan, seed++);
+            VocalAnalyzer.Voice voice = listen(song.audio, 44100);
+            TempoMap map = steadyMap(song.duration, 100);
+            List<Lrc.Line> lines = lyricFile(song, false);
+            VocalCharter.Chart chart = VocalCharter.build(lines, map, song.duration, voice);
+            VoiceSplitter.Guess guess = VoiceSplitter.guess(chart, voice, lines.size());
+            check(guess != null, "two voices are told apart in " + plan);
+            if (guess == null) continue;
+            int same = 0;
+            for (int i = 0; i < song.lines.size(); i++) if (guess.partOfLine[i] == song.lines.get(i).voice) same++;
+            int right = Math.max(same, song.lines.size() - same);
+            System.out.printf(Locale.US, "  %s: %d of %d lines given to the right singer (voices %.1f apart)%n", plan, right, song.lines.size(), guess.separation);
+            check(right >= 0.85 * song.lines.size(), "most lines given to the right singer in " + plan);
+            check(guess.partOfLine[0] == VocalCharter.PART_FIRST, "whoever sings the first line is the first singer");
+            // Told there are two singers (two artists named), the answer must be at least as good
+            VoiceSplitter.Guess sure = VoiceSplitter.guess(chart, voice, lines.size(), true);
+            int sameSure = 0;
+            for (int i = 0; sure != null && i < song.lines.size(); i++) if (sure.partOfLine[i] == song.lines.get(i).voice) sameSure++;
+            int rightSure = sure == null ? 0 : Math.max(sameSure, song.lines.size() - sameSure);
+            check(rightSure >= right - 1, "knowing there are two singers does not make it worse in " + plan + " (" + rightSure + " vs " + right + ")");
+            chart.assignParts(guess.partOfLine);
+            check(chart.twoParts() && chart.partLines[0] == guess.firstLines && chart.partLines[1] == guess.secondLines, "the guess is applied to the chart");
+        }
+        // One singer who both sings and raps must not be split into two people.
+        SynthVoice alone = new SynthVoice(44100, "SSRRSSRRSSRRSSRRLL", 50);
+        VocalAnalyzer.Voice voice = listen(alone.audio, 44100);
+        List<Lrc.Line> lines = lyricFile(alone, false);
+        VocalCharter.Chart chart = VocalCharter.build(lines, steadyMap(alone.duration, 100), alone.duration, voice);
+        VoiceSplitter.Guess guess = VoiceSplitter.guess(chart, voice, lines.size());
+        System.out.println("  one singer alone: " + (guess == null ? String.format(Locale.US, "not split (%.1f apart)", VoiceSplitter.lastSeparation) : "split " + guess.firstLines + "/" + guess.secondLines + String.format(Locale.US, " (%.1f apart)", guess.separation)));
+        check(guess == null, "one voice is not split into two singers");
+        check(VoiceSplitter.guess(chart, null, lines.size()) == null && VoiceSplitter.guess(new VocalCharter.Chart(), voice, 0) == null, "nothing to go on, no guess");
+    }
+
+    /** A band with two singers, analysed as the app would from separated instruments. */
+    private static final class TestSong {
+        SynthBand band;
+        SynthVoice song;
+        SongWriter.Stems stems;
+        SongWriter.Result result;
+    }
+
+    private static TestSong twoSingerSong() {
+        TestSong t = new TestSong();
+        t.band = new SynthBand(44100, 104.0, 0.02, 0.3, 4, 9);
+        AudioAnalyzer an = new AudioAnalyzer(t.band.sampleRate);
+        for (int i = 0; i < t.band.audio.length; i += 4096) an.feed(t.band.audio, i, Math.min(4096, t.band.audio.length - i));
+        t.song = new SynthVoice(44100, "SSrrSSrrSsRrLl", 31);
+        t.stems = new SongWriter.Stems();
+        t.stems.guitar = StemTest.analyze(t.band.guitarTrack, t.band.sampleRate);
+        t.stems.melodic = t.stems.guitar;
+        t.stems.bass = StemTest.analyze(t.band.bassTrack, t.band.sampleRate, true);
+        t.stems.guitarEnergy = StemTest.energy(t.band.guitarTrack);
+        t.stems.melodicEnergy = t.stems.guitarEnergy;
+        t.stems.bassEnergy = StemTest.energy(t.band.bassTrack);
+        t.stems.mixEnergy = StemTest.energy(t.band.audio);
+        t.stems.voice = listen(t.song.audio, 44100);
+
+        List<Lrc.Line> marked = lyricFile(t.song, true);
+        // One line for both of them together.
+        marked.set(4, new Lrc.Line(marked.get(4).time, marked.get(4).text, Lrc.BOTH));
+        t.result = SongWriter.analyze(an.finish(), marked, null, t.stems);
+        return t;
     }
 
     /**
-     * What a real separation leaves behind: a reverb tail on the voice, drums leaking through
-     * (a kick on every beat, hi-hats on eighths at 120 BPM) and a quiet keyboard chord.
+     * Writes the two-singer test song as a song folder, with the numbers the game should find in
+     * it next to it (expect.txt), for the check that runs the game's own scanner and loader
+     * over the folder (tests/GameReaderCheck).
      */
-    private static void roughen(float[] x, int sr, Random rnd) {
-        int[] delays = {(int) (0.031 * sr), (int) (0.047 * sr), (int) (0.067 * sr)};
-        float[] wet = new float[x.length];
-        for (int i = 0; i < x.length; i++) {
-            float v = x[i];
-            for (int d : delays) if (i >= d) v += 0.28f * wet[i - d];
-            wet[i] = v;
+    private static void writeForTheGame(File dir) throws Exception {
+        TestSong t = twoSingerSong();
+        SongWriter.Result r = t.result;
+        SongMeta meta = new SongMeta();
+        meta.title = "Two Voices";
+        meta.artist = "First One feat. Second One";
+        meta.singers = Lrc.artists(meta.artist, meta.title).toArray(new String[0]);
+        SongWriter.writeFolder(dir, meta, r, "song.ogg");
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("parts=").append(r.vocals.twoParts() ? 2 : 1).append('\n');
+        String[] instruments = {"guitar", "bass"};
+        com.clockworkblack.yargconverter.core.GuitarCharter.Chart[] charts = {r.chart, r.bassChart};
+        for (int c = 0; c < 2; c++) {
+            for (int d = 0; d < 4; d++) {
+                int held = 0, chords = 0;
+                for (com.clockworkblack.yargconverter.core.GuitarCharter.Note n : charts[c].notes.get(d)) {
+                    if (n.sustain > 0) held++;
+                    if (n.lane2 >= 0) chords++;
+                }
+                sb.append(instruments[c]).append('_').append(d).append('=').append(charts[c].notes.get(d).size()).append('\n');
+                sb.append(instruments[c]).append('_').append(d).append("_held=").append(held).append('\n');
+                sb.append(instruments[c]).append('_').append(d).append("_chords=").append(chords).append('\n');
+            }
         }
-        for (int i = 0; i < x.length; i++) x[i] = 0.8f * x[i] + 0.25f * wet[i];
-        double beat = 0.5;
-        for (int i = 0; i < x.length; i++) {
-            double t = i / (double) sr;
-            double inBeat = t % beat, inEighth = t % (beat / 2);
-            double kick = Math.exp(-inBeat * 30) * Math.sin(2 * Math.PI * (55 + 80 * Math.exp(-inBeat * 40)) * inBeat);
-            double hat = Math.exp(-inEighth * 90) * (rnd.nextDouble() - 0.5);
-            double keys = Math.sin(2 * Math.PI * 261.6 * t) + Math.sin(2 * Math.PI * 329.6 * t) + Math.sin(2 * Math.PI * 392.0 * t);
-            x[i] += (float) (0.03 * kick + 0.02 * hat + 0.004 * keys);
+        String[] keys = {"lead", "harm1", "harm2"};
+        int[] which = {-1, VocalCharter.PART_FIRST, VocalCharter.PART_SECOND};
+        for (int k = 0; k < 3; k++) {
+            int phrases = 0, words = 0, spoken = 0, slides = 0, star = 0;
+            for (VocalCharter.Phrase p : r.vocals.phrases) {
+                if (which[k] >= 0 && p.part != which[k] && p.part != VocalCharter.PART_BOTH) continue;
+                phrases++;
+                if (p.starPower) star++;
+                for (VocalCharter.Note n : p.notes) {
+                    if (n.slide) slides++;
+                    else {
+                        words++;
+                        if (n.spoken) spoken++;
+                    }
+                }
+            }
+            sb.append(keys[k]).append("_phrases=").append(phrases).append('\n');
+            sb.append(keys[k]).append("_words=").append(words).append('\n');
+            sb.append(keys[k]).append("_spoken=").append(spoken).append('\n');
+            sb.append(keys[k]).append("_slides=").append(slides).append('\n');
+            sb.append(keys[k]).append("_star=").append(star).append('\n');
         }
+        VocalCharter.Phrase firstPhrase = r.vocals.phrases.get(0), lastPhrase = r.vocals.phrases.get(r.vocals.phrases.size() - 1);
+        VocalCharter.Note lastWord = null;
+        for (VocalCharter.Note n : lastPhrase.notes) if (!n.slide) lastWord = n;
+        sb.append("first_word_ms=").append(Math.round(r.tempo.tickToTime(firstPhrase.notes.get(0).tick) * 1000)).append('\n');
+        sb.append("last_word_ms=").append(Math.round(r.tempo.tickToTime(lastWord.tick) * 1000)).append('\n');
+        Files.write(new File(dir, "expect.txt").toPath(), sb.toString().getBytes("UTF-8"));
+        System.out.println("Wrote " + dir + ":");
+        System.out.print(sb);
     }
 
-    /** A sung vowel: harmonics shaped by two formants, vibrato on long notes, soft attack. */
-    private static void sing(float[] x, int sr, Sung y, Random rnd) {
-        int a = (int) (y.start * sr), b = Math.min(x.length, (int) (y.end * sr));
-        double phase = 0;
-        double len = y.end - y.start;
-        for (int i = a; i < b; i++) {
-            double t = (i - a) / (double) sr;
-            double midi = y.midi;
-            if (y.runTo >= 0 && t > len * 0.5) midi = y.runTo;
-            if (len > 0.4) midi += 0.3 * Math.sin(2 * Math.PI * 5.5 * t) * Math.min(1, t / 0.3);
-            double f0 = 440 * Math.pow(2, (midi - 69) / 12.0);
-            phase += 2 * Math.PI * f0 / sr;
-            double env = Math.min(1, t / 0.03) * Math.min(1, (y.end - y.start - t) / 0.04);
-            double v = 0;
-            for (int h = 1; h <= 20 && h * f0 < sr / 2.5; h++) {
-                double hz = h * f0;
-                double formant = 1 + 3 * Math.exp(-Math.pow((hz - 700) / 250, 2)) + 2 * Math.exp(-Math.pow((hz - 1200) / 300, 2));
-                v += Math.sin(h * phase) * formant / h;
-            }
-            x[i] += (float) (0.12 * env * v + 0.004 * env * (rnd.nextDouble() - 0.5));
-        }
-        // A consonant: a short breathy burst just before the vowel.
-        for (int i = Math.max(0, a - (int) (0.03 * sr)); i < a; i++) x[i] += (float) (0.02 * (rnd.nextDouble() - 0.5));
+    /** Guitar, bass, and two singers through the whole pipeline and back out of the MIDI file. */
+    private static void wholeSong() throws Exception {
+        System.out.println("A whole song with two singers, written and read back");
+        TestSong t = twoSingerSong();
+        SynthBand band = t.band;
+        SynthVoice song = t.song;
+        SongWriter.Stems stems = t.stems;
+        SongWriter.Result r = t.result;
+        check(r.bassChart != null, "bass charted");
+        check(r.vocals.twoParts(), "two singers found in the marks");
+        check(r.vocals.partLines[0] + r.vocals.partLines[1] + r.vocals.partLines[2] == r.vocals.lines, "every line has a singer");
+        check(r.vocals.partLines[2] == 1, "one line for both");
+        check(r.vocalTier >= 0 && r.vocalTier <= 6, "vocals tier in range (" + r.vocalTier + ")");
+        int starred = 0;
+        for (VocalCharter.Phrase p : r.vocals.phrases) if (p.starPower) starred++;
+        check(starred >= 1, "some phrases carry star power");
+        structure(r.vocals, "whole song");
+
+        byte[] midi = MidiSong.build(r);
+        List<String> problems = MidiCheck.verify(midi, r);
+        for (String p : problems) check(false, "notes.mid: " + p);
+        System.out.println("  notes.mid: " + midi.length + " bytes, " + r.vocals.phrases.size() + " phrases, "
+                + r.vocals.sungLines + " sung and " + r.vocals.spokenLines + " rapped lines, singers "
+                + r.vocals.partLines[0] + "/" + r.vocals.partLines[1] + "/" + r.vocals.partLines[2]);
+
+        // One singer: no harmony tracks. No lyrics: no vocals at all.
+        SongWriter.Result solo = SongWriter.analyze(StemTest.analyze(band.audio, band.sampleRate), lyricFile(song, false), null, stems);
+        check(!solo.vocals.twoParts(), "unmarked lyrics are one singer");
+        for (String p : MidiCheck.verify(MidiSong.build(solo), solo)) check(false, "one singer notes.mid: " + p);
+        SongWriter.Result none = SongWriter.analyze(StemTest.analyze(band.audio, band.sampleRate), null, null, null);
+        check(none.vocals.phrases.isEmpty() && none.vocalTier == -1, "no lyrics, no vocals");
+        for (String p : MidiCheck.verify(MidiSong.build(none), none)) check(false, "no-lyrics notes.mid: " + p);
+
+        // The folder the game scans.
+        File dir = Files.createTempDirectory("yarg-song").toFile();
+        Files.write(new File(dir, "notes.chart").toPath(), "old".getBytes("UTF-8"));
+        SongMeta meta = new SongMeta();
+        meta.title = "Two Voices";
+        meta.artist = "First One feat. Second One";
+        meta.singers = Lrc.artists(meta.artist, meta.title).toArray(new String[0]);
+        SongWriter.writeFolder(dir, meta, r, "song.mp3");
+        check(new File(dir, "notes.mid").length() == midi.length, "notes.mid written");
+        check(!new File(dir, "notes.chart").exists(), "the old notes.chart is removed, so the song is not listed twice");
+        String ini = new String(Files.readAllBytes(new File(dir, "song.ini").toPath()), "UTF-8");
+        check(ini.contains("diff_vocals = " + r.vocalTier + "\n") && ini.contains("diff_vocals_harm = "), "song.ini lists the vocals");
+        String parts = new String(Files.readAllBytes(new File(dir, SongWriter.PARTS_FILE).toPath()), "UTF-8");
+        check(parts.equals("First One\nSecond One\n"), "singer names saved for the game: " + parts);
+        SongWriter.writeFolder(dir, meta, solo, "song.mp3");
+        check(!new File(dir, SongWriter.PARTS_FILE).exists(), "singer names removed when the song has one singer");
+        for (File f : dir.listFiles()) f.delete();
+        dir.delete();
     }
 }

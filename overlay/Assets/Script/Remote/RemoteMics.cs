@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using UnityEngine;
 using YARG.Audio.PitchDetection;
+using YARG.Audio.Vocals;
 using YARG.Core.Audio;
 using YARG.Input;
 using YARG.Settings;
@@ -181,7 +182,14 @@ namespace YARG.Remote
             }
         }
 
-        internal static void Feed(RemoteClient client, byte[] data, int offset, int count)
+        /// <summary>The network hold (ms) to assume for a phone mic that is not connected yet.</summary>
+        public const double DEFAULT_NETWORK_HOLD_MS = 20;
+
+        /// <param name="firstSample">
+        /// The phone's running count of the first sample in this packet, or -1 if the page did
+        /// not send one (an older copy of the page). It shows where packets were lost.
+        /// </param>
+        internal static void Feed(RemoteClient client, byte[] data, int offset, int count, long firstSample = -1)
         {
             RemoteMicDevice[] devices;
             int sampleRate;
@@ -198,7 +206,7 @@ namespace YARG.Remote
 
             foreach (var device in devices)
             {
-                device.Feed(data, offset, count, sampleRate);
+                device.Feed(data, offset, count, sampleRate, firstSample);
             }
         }
 
@@ -222,9 +230,12 @@ namespace YARG.Remote
     /// A microphone whose audio comes from a phone's browser (16-bit mono PCM over the WebSocket).
     /// Pitch and volume detection match <c>BassMicDevice</c>, so scoring behaves the same.
     /// </summary>
-    public sealed class RemoteMicDevice : MicDevice
+    public sealed class RemoteMicDevice : MicDevice, IVoiceMic
     {
         private const float MIC_HIT_INPUT_THRESHOLD = 25f;
+
+        // The original pitch tracker cannot work below this rate (it would never finish)
+        private const int CLASSIC_MIN_SAMPLE_RATE = 16000;
 
         private readonly object _lock = new object();
         private readonly ConcurrentQueue<MicOutputFrame> _frameQueue = new ConcurrentQueue<MicOutputFrame>();
@@ -237,8 +248,69 @@ namespace YARG.Remote
         private float? _lastPitch;
         private float? _lastAmplitude;
 
+        // The voice played back ("Vocal Monitoring"). Sound arrives on the network's thread and is
+        // played from the game's, which is the one that may talk to Android.
+        private const int MONITOR_CUSHION_MS = 80;
+        private const int MONITOR_MAX_WAITING = 24;
+        private volatile float _monitorGain;
+        private readonly ConcurrentQueue<short[]> _monitorQueue = new ConcurrentQueue<short[]>();
+#if UNITY_ANDROID && !UNITY_EDITOR
+        private AndroidJavaObject _monitor;
+#endif
+        private int _monitorRate;
+        private int _lastMonitorFrame = -1;
+        private float _monitorStartedAt;
+        private bool _checkedBluetooth;
+        private int _monitorOutput = -1;
+
+        // The new voice analysis (see VoiceInput.cs), used while "Improved Singing Detection"
+        // is on. With it off, the code below works as it did before.
+        private VoiceInput _voiceInput;
+        private readonly List<VoiceInputFrame> _voiceFrames = new List<VoiceInputFrame>();
+        private float[] _voiceSamples = new float[1024];
+        private bool _useVoiceInput;
+        private volatile bool _gateFrames;
+        private bool _strict;
+        private double _holdSeconds;
+        private long _nextSample = -1;
+
         internal RemoteMicDevice(string displayName) : base(displayName)
         {
+        }
+
+        /// <summary>
+        /// Called by the vocals player when a song starts (main thread). See <see cref="IVoiceMic"/>.
+        /// </summary>
+        public double BeginSong(bool strict)
+        {
+            bool improved = SettingsManager.Settings.ImprovedSingingDetection.Value;
+            double extra = SettingsManager.Settings.MicrophoneDelay.Value / 1000.0;
+            double networkHoldMs = RemotePlayManager.GetMicNetworkHoldMs(this);
+
+            lock (_lock)
+            {
+                _strict = strict;
+                _useVoiceInput = improved;
+                _gateFrames = improved;
+                _nextSample = -1;
+
+                if (!improved)
+                {
+                    // As before: the mic's usual network delay plus one 10 ms packet
+                    return (networkHoldMs + 10) / 1000.0 + extra;
+                }
+
+                double analysis = _voiceInput != null ? _voiceInput.AnalysisSeconds : 0.021;
+                _holdSeconds = VoiceMicTiming.RemoteHoldSeconds(analysis, networkHoldMs);
+                if (_voiceInput != null)
+                {
+                    _voiceInput.Reset();
+                    _voiceInput.Strict = strict;
+                    _voiceInput.HoldSeconds = _holdSeconds;
+                }
+
+                return _holdSeconds + VoiceMicTiming.BROWSER_CAPTURE_SECONDS + extra;
+            }
         }
 
         internal void SetSampleRate(int sampleRate)
@@ -257,13 +329,36 @@ namespace YARG.Remote
             }
 
             _sampleRate = sampleRate;
-            _pitchDetector = new PitchTracker(sampleRate);
+            _pitchDetector = sampleRate >= CLASSIC_MIN_SAMPLE_RATE ? new PitchTracker(sampleRate) : null;
             _chunk = new float[Math.Max(64, sampleRate * RECORD_PERIOD_MS / 1000)];
             _chunkFill = 0;
+
+            _voiceInput = new VoiceInput(sampleRate)
+            {
+                Strict = _strict,
+                HoldSeconds = _holdSeconds
+            };
+            _nextSample = -1;
         }
 
-        internal void Feed(byte[] data, int offset, int count, int sampleRate)
+        internal void Feed(byte[] data, int offset, int count, int sampleRate, long firstSample = -1)
         {
+            if (_monitorGain > 0f && count >= 2)
+            {
+                // Kept for playing back on the game's thread; if the game falls behind, the
+                // oldest goes, so the voice never lags further
+                var pcm = new short[count / 2];
+                for (int i = 0; i < pcm.Length; i++)
+                {
+                    int index = offset + i * 2;
+                    pcm[i] = (short) (data[index] | (data[index + 1] << 8));
+                }
+                _monitorQueue.Enqueue(pcm);
+                while (_monitorQueue.Count > MONITOR_MAX_WAITING && _monitorQueue.TryDequeue(out _))
+                {
+                }
+            }
+
             lock (_lock)
             {
                 SetSampleRateLocked(sampleRate);
@@ -272,10 +367,18 @@ namespace YARG.Remote
                 if (!IsRecordingOutput || _chunk == null)
                 {
                     _chunkFill = 0;
+                    _nextSample = -1;
                     return;
                 }
 
                 int samples = count / 2;
+
+                if (_useVoiceInput || _pitchDetector == null)
+                {
+                    FeedVoiceInput(data, offset, samples, firstSample);
+                    return;
+                }
+
                 for (int i = 0; i < samples; i++)
                 {
                     int index = offset + i * 2;
@@ -288,6 +391,51 @@ namespace YARG.Remote
                         _chunkFill = 0;
                     }
                 }
+            }
+        }
+
+        // The new analysis. Every result is stamped with the moment its sound arrived, counted
+        // in samples, so bursts and jitter on the Wi-Fi do not move it; packets the phone had
+        // to drop are counted as silence.
+        private void FeedVoiceInput(byte[] data, int offset, int samples, long firstSample)
+        {
+            double now = InputManager.CurrentInputTime;
+
+            if (samples <= 0 || _voiceInput == null)
+            {
+                return;
+            }
+
+            // Packets the phone dropped (it counts its samples) are fed as silence, which
+            // keeps the timing of everything after them right
+            long missing = VoiceMicTiming.MissingSamples(_nextSample, firstSample);
+            if (firstSample >= 0)
+            {
+                _nextSample = (firstSample + samples) & 0xFFFFFFFFL;
+            }
+
+            if (_voiceSamples.Length < samples)
+            {
+                _voiceSamples = new float[samples];
+            }
+
+            for (int i = 0; i < samples; i++)
+            {
+                int index = offset + i * 2;
+                _voiceSamples[i] = (short) (data[index] | (data[index + 1] << 8)) / 32768f;
+            }
+
+            _voiceFrames.Clear();
+            _voiceInput.Feed(new ReadOnlySpan<float>(_voiceSamples, 0, samples), now,
+                SettingsManager.Settings.MicrophoneSensitivity.Value, _voiceFrames, missing);
+
+            for (int i = 0; i < _voiceFrames.Count; i++)
+            {
+                var frame = _voiceFrames[i];
+
+                // A pitch of 0 means "sound, but no sung tone" (see MicInputContext)
+                _frameQueue.Enqueue(new MicOutputFrame(frame.Time, frame.IsHit,
+                    frame.IsHit ? -1f : frame.PitchHz, frame.LevelDb));
             }
         }
 
@@ -342,6 +490,8 @@ namespace YARG.Remote
                 _lastPitch = null;
                 _lastAmplitude = null;
                 _pitchDetector?.Reset();
+                _voiceInput?.Reset();
+                _nextSample = -1;
             }
             ClearOutputQueue();
             return 0;
@@ -349,7 +499,132 @@ namespace YARG.Remote
 
         public override bool DequeueOutputFrame(out MicOutputFrame frame)
         {
+            PumpMonitor();
+            // The new analysis stamps a frame with the moment it is due (see VoiceInput), which
+            // is a little ahead: hand it over when that moment has come.
+            // (Only the game's main thread takes frames out, so peeking first is safe.)
+            if (_gateFrames)
+            {
+                if (!_frameQueue.TryPeek(out frame) || frame.Time > InputManager.InputUpdateTime)
+                {
+                    frame = default;
+                    return false;
+                }
+            }
+
             return _frameQueue.TryDequeue(out frame);
+        }
+
+        /// <summary>Plays the sound that came in since the last frame (game thread, once a frame).</summary>
+        private void PumpMonitor()
+        {
+            if (_lastMonitorFrame == Time.frameCount)
+            {
+                return;
+            }
+            _lastMonitorFrame = Time.frameCount;
+
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                float gain = _monitorGain;
+                int rate = _sampleRate;
+                if (gain <= 0f || rate <= 0)
+                {
+                    if (_monitor != null)
+                    {
+                        _monitor.Call("setGain", 0f);
+                    }
+                    while (_monitorQueue.TryDequeue(out _))
+                    {
+                    }
+                    return;
+                }
+
+                if (_monitor != null && _monitorRate != rate)
+                {
+                    CloseMonitor();
+                }
+
+                if (_monitor == null)
+                {
+                    using var cls = new AndroidJavaClass("in.yarg.resurrected.YargVoiceMonitor");
+                    _monitor = cls.CallStatic<AndroidJavaObject>("open", rate, MONITOR_CUSHION_MS);
+                    if (_monitor == null)
+                    {
+                        // Android would not play it: stop asking until the level changes
+                        _monitorGain = 0f;
+                        return;
+                    }
+                    _monitorRate = rate;
+                    _monitorStartedAt = Time.unscaledTime;
+                    _checkedBluetooth = false;
+                    _monitorOutput = -1;
+                }
+
+                // The voice comes out where the game's sound does (Settings > Sound Output)
+                int output = YARG.Audio.AndroidOutput.DeviceId;
+                if (output != _monitorOutput)
+                {
+                    _monitorOutput = output;
+                    using var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer");
+                    using var activity = player.GetStatic<AndroidJavaObject>("currentActivity");
+                    _monitor.Call("setOutput", activity, output);
+                }
+
+                _monitor.Call("setGain", gain);
+                while (_monitorQueue.TryDequeue(out var pcm))
+                {
+                    _monitor.Call("write", pcm, pcm.Length);
+                }
+
+                if (Time.frameCount % 15 == 0 && _monitor.Call<int>("takeSqueals") > 0)
+                {
+                    YARG.Audio.SingerHelp.OnSquealed();
+                }
+
+                if (!_checkedBluetooth && Time.unscaledTime > _monitorStartedAt + 1.5f)
+                {
+                    _checkedBluetooth = true;
+                    if (_monitor.Call<bool>("isBluetooth"))
+                    {
+                        YARG.Audio.VoiceMonitor.WarnBluetooth();
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                YARG.Core.Logging.YargLogger.LogException(e, "Couldn't play a phone mic back");
+                CloseMonitor();
+                _monitorGain = 0f;
+            }
+#else
+            while (_monitorQueue.TryDequeue(out _))
+            {
+            }
+#endif
+        }
+
+        private void CloseMonitor()
+        {
+#if UNITY_ANDROID && !UNITY_EDITOR
+            if (_monitor == null)
+            {
+                return;
+            }
+
+            try
+            {
+                _monitor.Call("close");
+            }
+            catch (Exception)
+            {
+                // Already gone
+            }
+
+            _monitor.Dispose();
+            _monitor = null;
+#endif
         }
 
         public override void ClearOutputQueue()
@@ -361,7 +636,10 @@ namespace YARG.Remote
 
         public override void SetMonitoringLevel(float volume)
         {
-            // Hearing your own voice back isn't supported for phone mics (Wi-Fi delay would make it echo).
+            // Wi-Fi adds a delay (about a tenth of a second, with the cushion against its uneven
+            // bursts), so this is for hearing the singers in the room rather than for a singer's
+            // own ear; the level is the same "Vocal Monitoring" setting as for every mic.
+            _monitorGain = YARG.Audio.VoiceMonitor.Gain(volume);
         }
 
         public override SerializedMic Serialize()
@@ -372,6 +650,7 @@ namespace YARG.Remote
         protected override void DisposeManagedResources()
         {
             RemoteMics.Remove(this);
+            CloseMonitor();
         }
     }
 }

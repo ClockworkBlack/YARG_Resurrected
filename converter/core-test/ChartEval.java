@@ -15,7 +15,6 @@ final class ChartEval {
     double beatWorstMs, beatAvgMs;
     double downbeatRate;
     double coverage;        // guitar notes that got an Expert note
-    double timingAvgMs;     // matched Expert notes: average of (chart - audio), late is positive
     double offGuitar;       // Expert notes with no guitar note under them
     double samePitchSameFret;
     double rightDirection, wrongDirection;
@@ -99,9 +98,6 @@ final class ChartEval {
             }
         }
         e.coverage = (double) covered / Math.max(1, match.length);
-        double bias = 0;
-        for (int g = 0; g < match.length; g++) if (match[g] >= 0) bias += noteTime[match[g]] - truth.get(g).time;
-        e.timingAvgMs = 1000 * bias / Math.max(1, covered);
         int off = 0;
         for (boolean u : used) if (!u) off++;
         e.offGuitar = (double) off / Math.max(1, used.length);

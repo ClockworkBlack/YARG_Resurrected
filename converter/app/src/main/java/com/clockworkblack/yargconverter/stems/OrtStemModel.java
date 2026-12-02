@@ -31,6 +31,9 @@ public final class OrtStemModel implements StemSplitter.Model, AutoCloseable {
         OrtSession.SessionOptions options = new OrtSession.SessionOptions();
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
         if (threads > 0) options.setIntraOpNumThreads(threads);
+        // On a computer with an NVIDIA graphics card and the GPU build of the runtime (the desktop
+        // runner, e.g. on Colab): run there. Never set on a phone.
+        Gpu.add(options);
         session = env.createSession(modelPath, options);
         inputName = session.getInputNames().iterator().next();
         input = ByteBuffer.allocateDirect(2 * segment * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
