@@ -34,10 +34,12 @@ import android.widget.TextView;
 import com.clockworkblack.yargconverter.core.AudioAnalyzer;
 import com.clockworkblack.yargconverter.core.Features;
 import com.clockworkblack.yargconverter.core.GuitarCharter;
+import com.clockworkblack.yargconverter.core.LyricsCharter;
 import com.clockworkblack.yargconverter.core.Lrc;
 import com.clockworkblack.yargconverter.core.SongMeta;
 import com.clockworkblack.yargconverter.core.SongWriter;
 import com.clockworkblack.yargconverter.core.StemSplitter;
+import com.clockworkblack.yargconverter.core.VocalAnalyzer;
 import com.clockworkblack.yargconverter.stems.OrtStemModel;
 
 import java.io.BufferedInputStream;
@@ -410,7 +412,8 @@ public final class MainActivity extends Activity {
         } else if (requestCode == REQ_TAP) {
             String lrc = data.getStringExtra(TapSyncActivity.EXTRA_RESULT);
             if (lrc != null && !lrc.isEmpty()) {
-                lyricsBox.setText(lrc);
+                // Tapping times only the sung lines; put back the [Verse: Name] headers.
+                lyricsBox.setText(Lrc.restoreHeaders(lyricsBox.getText().toString(), lrc));
                 describeLyrics("Synced by tapping.");
             }
         }
@@ -517,10 +520,25 @@ public final class MainActivity extends Activity {
         if (text.trim().isEmpty()) {
             lyricsStatus.setText(prefix);
         } else if (Lrc.hasTimestamps(text)) {
-            lyricsStatus.setText(prefix + " " + Lrc.parse(text).size() + " timed lines, ready to use.");
+            List<Lrc.Line> lines = Lrc.creditBandToEveryone(Lrc.parse(text), artistBox.getText().toString());
+            lyricsStatus.setText(prefix + " " + lines.size() + " timed lines, ready to use." + singersNote(lines));
+            if (audioSeconds > 1 && !lines.isEmpty() && lines.get(lines.size() - 1).time > audioSeconds - 0.5) {
+                lyricsStatus.append(" Some lines are timed after your file ends (a longer version?); they will be left out.");
+            }
         } else {
             lyricsStatus.setText(prefix + " " + Lrc.plainLines(text).size() + " lines without times. Use \"Tap to sync\" to time them.");
         }
+    }
+
+    /** Who sings, as read from the lyrics, or how to say so. */
+    private static String singersNote(List<Lrc.Line> lines) {
+        List<String> singers = Lrc.singers(lines);
+        if (singers.size() >= 2) {
+            StringBuilder sb = new StringBuilder(" Singers: ");
+            for (int i = 0; i < singers.size(); i++) sb.append(i == 0 ? "" : ", ").append(singers.get(i));
+            return sb.append(". In YARG's Song Setup you can pick who to sing as.").toString();
+        }
+        return " Tip: put [Verse: Name] lines above each part (or start lines with \"Name:\") so players can choose which singer to sing as.";
     }
 
     private void findLyrics() {
@@ -582,7 +600,7 @@ public final class MainActivity extends Activity {
         String text = lyricsBox.getText().toString();
         ArrayList<String> lines = new ArrayList<>();
         if (Lrc.hasTimestamps(text)) {
-            for (Lrc.Line l : Lrc.parse(text)) if (!l.text.isEmpty()) lines.add(l.text);
+            lines.addAll(Lrc.sungLines(text));
         } else {
             lines.addAll(Lrc.plainLines(text));
         }
@@ -724,6 +742,8 @@ public final class MainActivity extends Activity {
     }
 
     private String runConversion(Uri uri, String name, SongMeta meta, List<Lrc.Line> lyrics, String lrcText, GuitarCharter.Options options, boolean useStems) throws IOException {
+        // Lines credited to the band itself are everyone's.
+        lyrics = Lrc.creditBandToEveryone(lyrics, meta.artist);
         File songs = new File(new File(Environment.getExternalStorageDirectory(), "YARG"), "songs");
         File dir = new File(new File(songs, SUBFOLDER), meta.folderName());
         if (!dir.isDirectory() && !dir.mkdirs()) {
@@ -821,7 +841,7 @@ public final class MainActivity extends Activity {
         if (result.noteCount(GuitarCharter.EXPERT) == 0) {
             throw new IOException("No notes could be found in this audio. Is it silent, or speech only?");
         }
-        SongWriter.writeFolder(dir, meta, result, audioFile);
+        SongWriter.writeFolder(dir, meta, result);
 
         if (copyAsIs) {
             status("Copying the audio…");
@@ -866,7 +886,7 @@ public final class MainActivity extends Activity {
         }
         sb.append("Recognised ").append(result.chart.soundGroups).append(" different notes and chords, and ")
                 .append(result.chart.repeatedMeasures).append(" measures that repeat\n");
-        sb.append(result.lyricLines > 0 ? "Lyrics: " + result.lyricLines + " lines\n" : "Lyrics: none\n");
+        appendVocals(sb, result, stems != null && stems.vocals != null);
         if (!copyAsIs) sb.append("Audio saved as WAV so YARG can play it.\n");
         sb.append("\nTo play it in YARG:\n")
                 .append("1. Open YARG (allow All files access if it asks).\n")
@@ -874,6 +894,34 @@ public final class MainActivity extends Activity {
                 .append("3. In the music library, Search for \"").append(meta.titleOrDefault())
                 .append("\", or sort by Charter: this one is under \"").append(meta.charter).append("\".");
         return sb.toString();
+    }
+
+    /** What became of the lyrics: how many lines, sung or spoken, and who sings them. */
+    private static void appendVocals(StringBuilder sb, SongWriter.Result result, boolean heardVocals) {
+        LyricsCharter.Result v = result.vocals;
+        if (v == null || v.phrases.isEmpty()) {
+            sb.append("Lyrics: none\n");
+            return;
+        }
+        sb.append("Lyrics: ").append(v.phrases.size()).append(" lines");
+        if (heardVocals) {
+            sb.append(String.format(Locale.US, ", %d placed on the singing; %d sung notes, %d spoken (rap or unclear)",
+                    v.linesOnVoice, v.pitchedNotes, v.spokenNotes));
+        } else {
+            sb.append(" (spoken notes paced to each line; split into instruments to get sung notes timed to the voice)");
+        }
+        sb.append('\n');
+        if (Math.abs(v.shift) >= 0.05) {
+            sb.append(String.format(Locale.US, "The lyrics file was %.2f s %s; moved to match the singing.\n", Math.abs(v.shift), v.shift > 0 ? "early" : "late"));
+        }
+        if (v.linesPastEnd > 0) {
+            sb.append(v.linesPastEnd).append(v.linesPastEnd == 1 ? " line was" : " lines were").append(" timed after the song ends and left out.\n");
+        }
+        if (v.vocalists.size() >= 2) {
+            sb.append("Singers: ");
+            for (int i = 0; i < v.vocalists.size(); i++) sb.append(i == 0 ? "" : ", ").append(v.vocalists.get(i));
+            sb.append(" (pick one in YARG under Song Setup > Sing as)\n");
+        }
     }
 
     /**
@@ -885,6 +933,9 @@ public final class MainActivity extends Activity {
         final AudioAnalyzer guitar = new AudioAnalyzer(StemSplitter.SAMPLE_RATE);
         final AudioAnalyzer melodic = new AudioAnalyzer(StemSplitter.SAMPLE_RATE);
         final AudioAnalyzer bass = new AudioAnalyzer(StemSplitter.SAMPLE_RATE, true);
+        // The singing on its own: times every lyric syllable and reads the sung notes.
+        final VocalAnalyzer voice = new VocalAnalyzer(StemSplitter.SAMPLE_RATE);
+        final float[] v = new float[StemSplitter.SEGMENT];
         final double[] energy = new double[4];
         final float[] g = new float[StemSplitter.SEGMENT];
         final float[] m = new float[StemSplitter.SEGMENT];
@@ -928,6 +979,7 @@ public final class MainActivity extends Activity {
                 public void accept(float[] mixLeft, float[] mixRight, float[][][] stems, int count) {
                     float[][] gt = stems[StemSplitter.GUITAR], ot = stems[StemSplitter.OTHER];
                     float[][] pn = stems[StemSplitter.PIANO], bs = stems[StemSplitter.BASS];
+                    float[][] vo = stems[StemSplitter.VOCALS];
                     for (int i = 0; i < count; i++) {
                         float gv = (gt[0][i] + gt[1][i]) * 0.5f;
                         float mv = gv + (ot[0][i] + ot[1][i] + pn[0][i] + pn[1][i]) * 0.5f;
@@ -936,6 +988,7 @@ public final class MainActivity extends Activity {
                         g[i] = gv;
                         m[i] = mv;
                         b[i] = bv;
+                        v[i] = (vo[0][i] + vo[1][i]) * 0.5f;
                         energy[0] += gv * gv;
                         energy[1] += mv * mv;
                         energy[2] += bv * bv;
@@ -944,6 +997,7 @@ public final class MainActivity extends Activity {
                     guitar.feed(g, 0, count);
                     melodic.feed(m, 0, count);
                     bass.feed(b, 0, count);
+                    voice.feed(v, 0, count);
                 }
             };
             StemSplitter.Progress report = new StemSplitter.Progress() {
@@ -970,6 +1024,7 @@ public final class MainActivity extends Activity {
         out.guitar = guitar.finish();
         out.melodic = melodic.finish();
         out.bass = bass.finish();
+        out.vocals = voice.finish();
         out.guitarEnergy = energy[0];
         out.melodicEnergy = energy[1];
         out.bassEnergy = energy[2];

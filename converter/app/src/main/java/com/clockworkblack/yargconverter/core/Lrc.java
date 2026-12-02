@@ -276,6 +276,30 @@ public final class Lrc {
         }
     }
 
+    /**
+     * The sung lines of timed lyrics as written, without their times: a "Name:" in front of a
+     * line stays, so timing them again keeps who sings what. Lines that are only a time (gaps),
+     * info tags and headers are left out.
+     */
+    public static List<String> sungLines(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null) return out;
+        for (String raw : text.split("\\r?\\n")) {
+            Matcher m = STAMP.matcher(raw);
+            int end = 0;
+            boolean timed = false;
+            while (m.find() && m.start() == end) {
+                end = m.end();
+                timed = true;
+            }
+            if (!timed) continue;
+            String rest = WORD_STAMP.matcher(raw.substring(end)).replaceAll("").replaceAll("\\s+", " ").trim();
+            if (rest.isEmpty() || TAG.matcher(rest).matches() || BRACKETED.matcher(rest).matches()) continue;
+            out.add(rest);
+        }
+        return out;
+    }
+
     /** Splits pasted lyrics into the lines that will be shown, dropping blanks and "[Chorus]" style headers. */
     public static List<String> plainLines(String text) {
         List<String> out = new ArrayList<>();

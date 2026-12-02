@@ -392,6 +392,9 @@ public final class CoreTest {
         List<Lrc.Line> back = Lrc.parse(Lrc.restoreHeaders(pasted, tapped));
         check(back.size() == 3 && back.get(0).singers.equals(java.util.Collections.singletonList("Kelly"))
                 && back.get(1).singers.size() == 1 && back.get(2).singers.isEmpty(), "headers survive tap to sync");
+        // Re-timing timed lyrics keeps a "Name:" in front of a line, drops gaps, tags and headers.
+        List<String> sung = Lrc.sungLines("[ar: Destiny's Child]\n[Chorus]\n[00:01.00]Kelly: Say my name\n[00:02.50]\n[00:03.00]<00:03.00>Say <00:03.40>my name\n");
+        check(sung.equals(java.util.Arrays.asList("Kelly: Say my name", "Say my name")), "sung lines for re-timing: " + sung);
 
         // Syllables.
         String[][] syl = {{"baby", "ba|by"}, {"name,", "name,"}, {"love", "love"}, {"little", "lit|tle"}, {"around", "a|round"},
