@@ -100,7 +100,7 @@ public final class LyricsCharter {
             if (syls.isEmpty()) continue;
             anchorWords(syls, line, r.shift);
 
-            boolean placed = v != null && v.place(syls, Math.max(prevEnd + 0.02, start), start, next, duration);
+            boolean placed = v != null && v.place(syls, prevEnd + 0.02, start, next, duration);
             if (!placed) pace(syls, Math.max(prevEnd + 0.02, start), next, duration);
 
             Phrase p = toPhrase(syls, map, r.phrases.isEmpty() ? 0 : r.phrases.get(r.phrases.size() - 1).end + 1);
@@ -267,6 +267,9 @@ public final class LyricsCharter {
     // ------------------------------------------------------------------ listening to the vocals
 
     /** The separated vocals, prepared for timing lyrics. */
+    /** Line alignment: cost of a syllable on no new sound, of leaving one unused, of straying. */
+    private static final double VIRTUAL_COST = 1.2, SKIP_COST = 0.6, DEVIATION_COST = 4.0;
+
     private static final class Voice {
         final VocalAnalyzer.Track t;
         final boolean[] active;
@@ -350,7 +353,20 @@ public final class LyricsCharter {
                     if (score[b] > score[k] || (score[b] == score[k] && b < k)) peak = false;
                 }
                 if (!peak) continue;
-                frames.add(k);
+                // A rise in loudness peaks near the top of the attack; the sound began
+                // earlier, about where it was half way up.
+                int at = k;
+                if (!(active[k] && !active[k - 1])) {
+                    int m = k;
+                    for (int b = Math.max(0, k - 6); b < k; b++) if (logLevel[b] < logLevel[m]) m = b;
+                    if (m < k) {
+                        float half = logLevel[m] + 0.5f * (logLevel[k] - logLevel[m]);
+                        at = m + 1;
+                        while (at < k && logLevel[at] < half) at++;
+                    }
+                }
+                if (!frames.isEmpty() && frames.get(frames.size() - 1) >= at) continue;
+                frames.add(at);
                 strengths.add(score[k]);
             }
             int[] f = new int[frames.size()];
@@ -462,24 +478,10 @@ public final class LyricsCharter {
             boolean useClock = v >= 0.08 * k;
             spread(syls, start, end, useClock ? clock : null);
 
-            // Move each syllable onto the nearest new sound the voice makes around it.
+            // Move the syllables onto the new sounds the voice makes, the whole line at once.
             double avg = (useClock ? v : end - start) / k;
-            double tol = Math.max(0.05, Math.min(0.3, 0.45 * avg));
             double minGap = Math.min(0.07, 0.6 * avg);
-            for (int s = 1; s < k; s++) {
-                Syl y = syls.get(s);
-                double prev = syls.get(s - 1).start;
-                double latest = end - minGap * (k - s);
-                if (Double.isNaN(y.anchor)) {
-                    int o = nearestOnset(y.start - tol, y.start + tol, y.start, tol);
-                    if (o >= 0) {
-                        double ot = t.timeOf(onsetFrame[o]);
-                        if (ot > prev + minGap && ot < latest) y.start = ot;
-                    }
-                }
-                if (y.start < prev + minGap) y.start = prev + minGap;
-                if (y.start > latest) y.start = Math.max(prev + minGap * 0.5, latest);
-            }
+            align(syls, start, end, useClock ? clock : null, minGap);
             // Each syllable lasts until the next, or until the voice pauses before it.
             for (int s = 0; s < k; s++) {
                 Syl y = syls.get(s);
@@ -502,6 +504,118 @@ public final class LyricsCharter {
             }
             pitch(syls);
             return true;
+        }
+
+        /**
+         * Picks, for every syllable after the first, either one of the new sounds the voice makes
+         * in the line or (when none fits) its evenly spread time. The best choice for the whole
+         * line wins: strong new sounds used, few left unused between syllables (each one is
+         * usually a syllable of its own), and syllables not far from their spread positions. So
+         * one missed sound does not push every later syllable onto the wrong one.
+         */
+        private void align(List<Syl> syls, double start, double end, double[] clock, double minGap) {
+            int k = syls.size();
+            if (k < 2) return;
+            // The new sounds inside the line (not the one that starts it).
+            List<Double> ot = new ArrayList<>();
+            List<Float> os = new ArrayList<>();
+            for (int o = lowerBound(t.frameAt(start)); o < onsetFrame.length; o++) {
+                double x = t.timeOf(onsetFrame[o]);
+                if (x >= end) break;
+                if (x <= start + 0.04) continue;
+                ot.add(x);
+                os.add(onsetStrength[o]);
+            }
+            int m = ot.size();
+            double[] prefix = new double[m + 1];
+            for (int j = 0; j < m; j++) prefix[j + 1] = prefix[j] + os.get(j);
+            double v0 = clock != null ? voicedAt(clock, start) : start;
+            double vTotal = Math.max(1e-3, (clock != null ? voicedAt(clock, end) : end) - v0);
+
+            // Choices per syllable: {time, gain, onset index or -1}.
+            List<double[]>[] choices = new List[k];
+            for (int s = 1; s < k; s++) {
+                Syl y = syls.get(s);
+                List<double[]> c = new ArrayList<>();
+                choices[s] = c;
+                if (!Double.isNaN(y.anchor)) {
+                    c.add(new double[] {y.start, 0, -1});
+                    continue;
+                }
+                double est = clock != null ? voicedAt(clock, y.start) : y.start;
+                c.add(new double[] {y.start, -VIRTUAL_COST, -1});
+                for (int j = 0; j < m; j++) {
+                    double x = ot.get(j);
+                    double dev = Math.abs((clock != null ? voicedAt(clock, x) : x) - est) / vTotal;
+                    if (dev > 0.45) continue;
+                    c.add(new double[] {x, os.get(j) - DEVIATION_COST * dev, j});
+                }
+            }
+            double[][] best = new double[k][];
+            int[][] from = new int[k][];
+            for (int s = 1; s < k; s++) {
+                List<double[]> c = choices[s];
+                best[s] = new double[c.size()];
+                from[s] = new int[c.size()];
+                for (int a = 0; a < c.size(); a++) {
+                    double[] here = c.get(a);
+                    best[s][a] = Double.NEGATIVE_INFINITY;
+                    if (s == 1) {
+                        if (here[0] >= start + minGap) best[s][a] = here[1] - SKIP_COST * skipped(ot, prefix, start + 0.04, -1, here);
+                        continue;
+                    }
+                    List<double[]> pc = choices[s - 1];
+                    for (int b = 0; b < pc.size(); b++) {
+                        double[] prev = pc.get(b);
+                        if (best[s - 1][b] == Double.NEGATIVE_INFINITY || here[0] < prev[0] + minGap) continue;
+                        // An onset cannot carry two syllables.
+                        if (here[2] >= 0 && here[2] == prev[2]) continue;
+                        double score = best[s - 1][b] + here[1] - SKIP_COST * skipped(ot, prefix, prev[0], (int) prev[2], here);
+                        if (score > best[s][a]) {
+                            best[s][a] = score;
+                            from[s][a] = b;
+                        }
+                    }
+                }
+            }
+            // New sounds after the last syllable starts are left unused too, unless it is long
+            // enough to be sung as a run.
+            int pick = -1;
+            double top = Double.NEGATIVE_INFINITY;
+            List<double[]> lastChoices = choices[k - 1];
+            for (int a = 0; a < lastChoices.size(); a++) {
+                if (best[k - 1][a] == Double.NEGATIVE_INFINITY) continue;
+                double[] here = lastChoices.get(a);
+                if (here[0] > end - minGap) continue;
+                double tail = SKIP_COST * 0.5 * skipped(ot, prefix, here[0], (int) here[2], new double[] {end, 0, -1});
+                if (best[k - 1][a] - tail > top) {
+                    top = best[k - 1][a] - tail;
+                    pick = a;
+                }
+            }
+            if (pick < 0) return; // keep the spread times
+            for (int s = k - 1; s >= 1; s--) {
+                syls.get(s).start = choices[s].get(pick)[0];
+                pick = from[s][pick];
+            }
+        }
+
+        /** Strength of the new sounds strictly between two choices (onsets themselves excluded). */
+        private static double skipped(List<Double> ot, double[] prefix, double after, int afterIndex, double[] here) {
+            int lo = afterIndex >= 0 ? afterIndex + 1 : upper(ot, after);
+            int hi = here[2] >= 0 ? (int) here[2] : upper(ot, here[0] - 1e-9);
+            return hi > lo ? prefix[hi] - prefix[lo] : 0;
+        }
+
+        /** Index of the first onset later than {@code x}. */
+        private static int upper(List<Double> ot, double x) {
+            int lo = 0, hi = ot.size();
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (ot.get(mid) <= x) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
         }
 
         private int nearestOnset(double a, double b, double target, double tol) {

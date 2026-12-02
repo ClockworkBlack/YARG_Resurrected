@@ -43,6 +43,7 @@ public final class CoreTest {
         oddInputs();
         failures += StemTest.run();
         lyrics();
+        failures += VocalTest.run();
         if (failures > 0) {
             System.out.println("FAILED: " + failures + " check(s)");
             System.exit(1);
