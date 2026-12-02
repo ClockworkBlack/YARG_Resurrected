@@ -57,8 +57,24 @@ public final class GuitarCharter {
     private static final double[] SAME_GAP_SEC = {0.36, 0.25, 0.17, 0.14};
     /** Notes this close after a different fret are hammer-ons (Hard and Expert); anything slower is strummed. */
     private static final double[] HOPO_SEC = {0, 0, 0.15, 0.17};
+
+    /** Shortest time between two notes on a level (0 Easy .. 3 Expert); same fret twice needs {@link #sameFretGapSeconds}. */
+    public static double minGapSeconds(int level) {
+        return MIN_GAP_SEC[level];
+    }
+
+    public static double sameFretGapSeconds(int level) {
+        return SAME_GAP_SEC[level];
+    }
+
+    /** Longest gap a hammer-on may follow on a level (0 where there are none). */
+    public static double hopoSeconds(int level) {
+        return HOPO_SEC[level];
+    }
     /** How much stronger a bare drum hit has to be to earn a sixteenth note of its own. */
     private static final float DRUM_SIXTEENTH = 2.2f;
+    /** The same on beats and eighths. */
+    private static final float DRUM_SLOT = 1.6f;
     // Expert: strength needed on a measure start, a beat, an eighth and a sixteenth. A full band
     // has something on nearly every subdivision; weak in-between sounds are left out so the chart
     // is not a constant stream.
@@ -521,8 +537,10 @@ public final class GuitarCharter {
                 int level = levelOf(cx, tick);
                 float strength = pooled[fam][s] / size;
                 double need = LEVEL_NEED[level] * cx.threshold;
-                // Hi-hats ticking away in sixteenths are rhythm, not something to strum.
-                if (level == 3 && pitched[fam][s] * 2 < present[fam][s]) need *= DRUM_SIXTEENTH;
+                // Hi-hats ticking away are rhythm, not something to strum. In a slow song read
+                // at double time their sixteenths land on eighths and even beats, so a slot that
+                // is mostly drums needs more on every level, most of all on sixteenths.
+                if (pitched[fam][s] * 2 < present[fam][s]) need *= level == 3 ? DRUM_SIXTEENTH : DRUM_SLOT;
                 if (strength < need) continue;
                 if (size > 1 && present[fam][s] * 2 < size) continue;
                 picks.add(new Pick(tick, grids[m][s], strength, level));

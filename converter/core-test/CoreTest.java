@@ -40,6 +40,8 @@ public final class CoreTest {
         band("Band, fast 142 BPM at 48 kHz", new SynthBand(48000, 142.0, 0.015, 0.10, 4, 7), 4);
         band("Band, busy mix 96 BPM", new SynthBand(44100, 96.0, 0.02, 0.50, 4, 7, true), 4);
         band("Band, waltz 126 BPM", new SynthBand(44100, 126.0, 0.0, 0.30, 3, 7), 3);
+        rnb("Slow R&B, half-time 138 BPM, trap hi-hats, soft guitar", SynthBand.rnb(44100, 138.0, 9));
+        rnb("Slow R&B, 72 BPM", SynthBand.rnb(44100, 72.0, 5));
         oddInputs();
         failures += StemTest.run();
         lyrics();
@@ -88,6 +90,62 @@ public final class CoreTest {
                 check(n.lane >= 0 && n.lane <= top && n.lane2 <= top && n.lane2 != n.lane, "frets in range for level " + d);
                 check(d != 0 || n.lane2 < 0, "no chords on Easy");
             }
+        }
+        validateMidi(new SongMeta(), r, false);
+    }
+
+    /**
+     * Slow R&B (songs like Folded): soft guitar under busy trap hi-hats and an 808. The chart must
+     * follow the guitar without lagging behind it, never chart the hats or the 808, and stay
+     * playable: notes far enough apart for each level, hammer-ons only where a fret changes
+     * quickly, and every other note strummed.
+     */
+    private static void rnb(String name, SynthBand song) throws Exception {
+        System.out.println(name);
+        AudioAnalyzer an = new AudioAnalyzer(song.sampleRate);
+        for (int i = 0; i < song.audio.length; i += 4096) an.feed(song.audio, i, Math.min(4096, song.audio.length - i));
+        SongWriter.Result r = SongWriter.analyze(an.finish(), null);
+        ChartEval e = ChartEval.score(song, r);
+        System.out.println(e.report());
+        System.out.printf(java.util.Locale.US, "  timing: chart is %+.1f ms from the guitar on average%n", e.timingAvgMs);
+        check(Math.abs(e.tempoRatio - 1) < 0.04 || Math.abs(e.tempoRatio - 2) < 0.08 || Math.abs(e.tempoRatio - 0.5) < 0.02, "tempo right or a clean double/half (" + e.tempoRatio + ")");
+        check(e.coverage >= 0.85, "guitar notes are charted");
+        int drumNotes = 0;
+        for (GuitarCharter.Note n : r.chart.notes.get(3)) {
+            double t = r.tempo.tickToTime(n.tick), near = 1;
+            for (SynthBand.GuitarNote g : song.guitar) near = Math.min(near, Math.abs(g.time - t));
+            for (double k : song.keysHits) near = Math.min(near, Math.abs(k - t));
+            if (near > 0.045) drumNotes++;
+        }
+        System.out.printf(java.util.Locale.US, "  Expert notes on drums or 808 alone: %d of %d%n", drumNotes, r.chart.notes.get(3).size());
+        check(drumNotes <= 0.03 * r.chart.notes.get(3).size(), "no notes from the hi-hats or the 808");
+        check(Math.abs(e.timingAvgMs) <= 12, "notes do not lag behind the guitar");
+        check(e.samePitchSameFret >= 0.8, "same note keeps its fret");
+        check(e.subset >= 0.99, "easier levels are thinned-out Expert");
+        check(e.counts[0] < e.counts[1] && e.counts[1] < e.counts[2] && e.counts[2] <= e.counts[3], "note counts rise with difficulty");
+        String[] levels = {"Easy", "Medium", "Hard", "Expert"};
+        for (int d = 0; d < 4; d++) {
+            List<GuitarCharter.Note> notes = r.chart.notes.get(d);
+            int tooClose = 0, badHopo = 0, hopos = 0;
+            double shortest = 1e9;
+            for (int i = 1; i < notes.size(); i++) {
+                GuitarCharter.Note a = notes.get(i - 1), b = notes.get(i);
+                double gap = r.tempo.tickToTime(b.tick) - r.tempo.tickToTime(a.tick);
+                boolean same = a.lane == b.lane && a.lane2 == b.lane2;
+                shortest = Math.min(shortest, gap);
+                if (gap < (same ? GuitarCharter.sameFretGapSeconds(d) : GuitarCharter.minGapSeconds(d)) - 0.002) tooClose++;
+                if (b.hopo) {
+                    hopos++;
+                    // A hammer-on needs a new fret, a single note, no sustain before it, and to come quickly.
+                    boolean ok = b.lane2 < 0 && b.lane != a.lane && b.lane != a.lane2 && a.sustain == 0
+                            && gap <= GuitarCharter.hopoSeconds(d) + 0.002;
+                    if (!ok) badHopo++;
+                }
+            }
+            System.out.printf(java.util.Locale.US, "  %s: %d notes, closest %.0f ms, %d hammer-ons%n", levels[d], notes.size(), shortest * 1000, hopos);
+            check(tooClose == 0, levels[d] + ": no notes too close to hit (" + tooClose + ")");
+            check(badHopo == 0, levels[d] + ": hammer-ons only where they can be played (" + badHopo + ")");
+            check(d >= 2 || hopos == 0, levels[d] + ": no hammer-ons");
         }
         validateMidi(new SongMeta(), r, false);
     }
@@ -198,6 +256,17 @@ public final class CoreTest {
         if (!expert.isEmpty()) {
             System.out.printf("  expert notes on real sounds: %d%% (avg offset %+.1f ms)%n", near * 100 / expert.size(), bias / expert.size() * 1000);
             check(near >= expert.size() * 0.92, "expert notes line up with sounds");
+            int melody = 0;
+            for (double nt : noteTimes) {
+                for (GuitarCharter.Note note : expert) {
+                    if (Math.abs(r.tempo.tickToTime(note.tick) - nt) < 0.045) {
+                        melody++;
+                        break;
+                    }
+                }
+            }
+            System.out.printf("  melody notes charted on Expert: %d%%%n", melody * 100 / Math.max(1, noteTimes.size()));
+            check(melody >= 0.85 * noteTimes.size(), "melody notes charted");
         }
         check(r.noteCount(0) > 0 && r.noteCount(0) < r.noteCount(1) && r.noteCount(1) < r.noteCount(2) && r.noteCount(2) <= r.noteCount(3),
                 "note counts rise with difficulty");
