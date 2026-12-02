@@ -58,6 +58,7 @@ jobs:
           javac -cp onnxruntime.jar -d out \
             $(find converter/app/src/main/java -path '*core*' -name '*.java') \
             converter/app/src/main/java/com/clockworkblack/yargconverter/stems/OrtStemModel.java \
+            converter/app/src/main/java/com/clockworkblack/yargconverter/stems/Gpu.java \
             converter/core-test/*.java converter/model-test/*.java
           java -Xmx3g -cp out:onnxruntime.jar StemCheck model/htdemucs_6s.onnx
 
