@@ -1,0 +1,36 @@
+diff --git a/Assets/Script/Gameplay/GameManager.Loading.cs b/Assets/Script/Gameplay/GameManager.Loading.cs
+index e97923d..bdd99c4 100644
+--- a/Assets/Script/Gameplay/GameManager.Loading.cs
++++ b/Assets/Script/Gameplay/GameManager.Loading.cs
+@@ -375,6 +375,7 @@ namespace YARG.Gameplay
+                 Chart = Song.LoadChart();
+                 if (Chart != null)
+                 {
++                    ApplyVocalist();
+                     GenerateVenueTrack();
+                     GenerateLipsyncTrack();
+                 }
+@@ -391,6 +392,23 @@ namespace YARG.Gameplay
+             }
+         }
+ 
++        // Song Setup's "Sing as": the solo vocals keep only the chosen singer's lines. A replay
++        // is always played back against the chart as written.
++        private void ApplyVocalist()
++        {
++            int choice = YARG.Menu.SongSetup.SongSetupState.VocalistFor(Song);
++            if (choice <= 0 || ReplayInfo != null)
++            {
++                return;
++            }
++
++            var parts = YARG.Menu.SongSetup.SongSetupState.Vocalists;
++            if (parts != null && parts.Apply(Chart, choice))
++            {
++                YargLogger.LogFormatInfo("Vocals: singing as {0}", parts.Label(choice));
++            }
++        }
++
+         private void GenerateVenueTrack()
+         {
+             // If we have no venue events, attempt to load from milo

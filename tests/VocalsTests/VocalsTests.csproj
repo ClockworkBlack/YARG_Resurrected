@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Loads a song made by YARG Converter with the game's own chart reader (YARG.Core) and checks
+    the vocals, harmonies, lyrics, guitar note types and Song Setup's "Sing as" filter.
+    Run: dotnet run -c Release -p:YargCore=(path to YARG.Core.csproj), then the song folder after a double dash.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- Unity 6 compiles C# 9, so test with the same language version. -->
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>VocalsTests</RootNamespace>
+    <YargCore Condition="'$(YargCore)' == ''">../../../yarg/YARG.Core/YARG.Core/YARG.Core.csproj</YargCore>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(YargCore)" />
+    <Compile Include="../../overlay/Assets/Script/Gameplay/VocalistParts.cs" Link="VocalistParts.cs" />
+    <!-- Compiled too, so Song Setup's state (no Unity in it) is type-checked against YARG.Core. -->
+    <Compile Include="../../overlay/Assets/Script/Menu/SongSetup/SongSetupState.cs" Link="SongSetupState.cs" />
+  </ItemGroup>
+
+</Project>

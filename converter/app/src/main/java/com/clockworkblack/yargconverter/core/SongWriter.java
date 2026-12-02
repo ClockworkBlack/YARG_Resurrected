@@ -310,7 +310,7 @@ public final class SongWriter {
      * Resurrected's Song Setup reads this to offer "sing as" a single vocalist.
      */
     public static void writeVocalists(Writer w, LyricsCharter.Result vocals) throws IOException {
-        w.write("# Written by YARG Converter for YARG Resurrected (Song Setup > Vocalist).\n");
+        w.write("# Written by YARG Converter for YARG Resurrected (Song Setup > Sing as).\n");
         w.write("# name N = singer; phrase = start tick, end tick (PART VOCALS), then the singers' numbers, or \"all\".\n");
         for (int i = 0; i < vocals.vocalists.size(); i++) {
             w.write("name " + (i + 1) + " = " + line(vocals.vocalists.get(i)) + "\n");

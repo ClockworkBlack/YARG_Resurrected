@@ -27,6 +27,10 @@ public final class CoreTest {
     private static int failures;
 
     public static void main(String[] args) throws Exception {
+        if (args.length == 2 && args[0].equals("sample")) {
+            VocalTest.writeSample(new File(args[1]));
+            return;
+        }
         if (args.length >= 3) {
             cli(args);
             return;

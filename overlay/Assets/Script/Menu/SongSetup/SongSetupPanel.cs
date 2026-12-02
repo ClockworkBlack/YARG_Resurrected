@@ -85,6 +85,7 @@ namespace YARG.Menu.SongSetup
         private TextMeshProUGUI _sectionLabel;
         private TextMeshProUGUI _previewButton;
         private TextMeshProUGUI _freestyleButton;
+        private TextMeshProUGUI _vocalistButton;
         private RectTransform   _speedFill;
         private RectTransform   _keyFill;
         private RectTransform   _selection;
@@ -176,9 +177,13 @@ namespace YARG.Menu.SongSetup
             string section = SongSetupState.TryGetSpan(song, out double a, out double b)
                 ? $"{Clock(a)} to {Clock(b)}"
                 : "whole song";
-            string text = $"<b>SONG SETUP</b>  Tap for speed, key, section and freestyle  |  "
+            int vocalist = SongSetupState.VocalistFor(song);
+            string text = $"<b>SONG SETUP</b>  Tap for speed, key, section, freestyle and singer  |  "
                 + $"{Mathf.RoundToInt(menu.ShownSongSpeed * 100f)}%  |  key {Signed(Mathf.RoundToInt(key))}  |  {section}"
-                + (SongSetupState.Freestyle ? "  |  <color=#FFD84D>freestyle on</color>" : "");
+                + (SongSetupState.Freestyle ? "  |  <color=#FFD84D>freestyle on</color>" : "")
+                + (vocalist > 0 && SongSetupState.Vocalists != null
+                    ? $"  |  <color=#FFD84D>singing as {SongSetupState.Vocalists.Label(vocalist)}</color>"
+                    : "");
             if (text != _lastBarText)
             {
                 _lastBarText = text;
@@ -470,6 +475,13 @@ namespace YARG.Menu.SongSetup
             SetKey(0);
             WholeSong();
             SongSetupState.Freestyle = false;
+            SongSetupState.ResetVocalist();
+            RefreshLabels();
+        }
+
+        private void NextVocalist()
+        {
+            SongSetupState.NextVocalist();
             RefreshLabels();
         }
 
@@ -569,8 +581,14 @@ namespace YARG.Menu.SongSetup
                 : _playWhenLoaded ? "Loading..."
                 : "Play preview";
             _freestyleButton.text = SongSetupState.Freestyle
-                ? "Freestyle guitar: ON"
-                : "Freestyle guitar: off";
+                ? "Freestyle: ON"
+                : "Freestyle: off";
+            var singers = SongSetupState.Vocalists;
+            _vocalistButton.text = singers == null
+                ? "<color=#8090A8>Sing as: one singer</color>"
+                : SongSetupState.Vocalist == 0
+                    ? "Sing as: everyone"
+                    : $"Sing as: <color=#FFD84D>{singers.Label(SongSetupState.Vocalist)}</color>";
 
             SetFill(_speedFill, 0f, (_speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED));
             float middle = 0.5f;
@@ -698,10 +716,13 @@ namespace YARG.Menu.SongSetup
                 () => SetEnd(PreviewPosition, false));
             TextButton(panel, 0.77f, 0.185f, 0.96f, 0.285f, "Whole song", Dark, Color.white, WholeSong);
 
-            _freestyleButton = TextButton(panel, 0.04f, 0.045f, 0.44f, 0.145f, "Freestyle guitar: off", Dark,
+            _freestyleButton = TextButton(panel, 0.04f, 0.045f, 0.31f, 0.145f, "Freestyle: off", Dark,
                 Color.white, ToggleFreestyle);
-            TextButton(panel, 0.46f, 0.045f, 0.66f, 0.145f, "Reset", Dark, Color.white, ResetAll);
-            TextButton(panel, 0.68f, 0.045f, 0.96f, 0.145f, "Done", Yellow, Color.black, Close);
+            // Vocals: sing one singer's lines (songs with named singers or harmony parts).
+            _vocalistButton = TextButton(panel, 0.33f, 0.045f, 0.62f, 0.145f, "Sing as: everyone", Dark,
+                Color.white, NextVocalist);
+            TextButton(panel, 0.64f, 0.045f, 0.78f, 0.145f, "Reset", Dark, Color.white, ResetAll);
+            TextButton(panel, 0.80f, 0.045f, 0.96f, 0.145f, "Done", Yellow, Color.black, Close);
 
             _panel.SetActive(false);
         }

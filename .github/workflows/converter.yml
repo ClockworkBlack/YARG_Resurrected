@@ -8,6 +8,10 @@ on:
   push:
     paths:
       - "converter/**"
+      - "tests/VocalsTests/**"
+      - "overlay/Assets/Script/Gameplay/VocalistParts.cs"
+      - "overlay/Assets/Script/Menu/SongSetup/SongSetupState.cs"
+      - "patches-core/**"
       - ".github/workflows/converter.yml"
 
 permissions:
@@ -82,6 +86,46 @@ jobs:
           name: sample-song
           path: sample-song
           if-no-files-found: ignore
+
+  game-reader:
+    name: Converter songs read by the game (vocals, harmonies, Sing as)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPSTREAM_REPO: putudarma/YARG-DROID
+      UPSTREAM_REF: 9bebad16e63cde7022a1fb7b261b541c1fae5361
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Write a sample song (slow R&B band, three singers) the way the app does
+        working-directory: converter/core-test
+        run: |
+          javac -d out $(find ../app/src/main/java -path '*core*' -name '*.java') *.java
+          java -cp out CoreTest sample "$RUNNER_TEMP/sample-song"
+
+      - name: Get the game's chart reader (YARG.Core, as the game build uses it)
+        run: |
+          git init "$RUNNER_TEMP/yarg"
+          cd "$RUNNER_TEMP/yarg"
+          git remote add origin "https://github.com/$UPSTREAM_REPO"
+          GIT_LFS_SKIP_SMUDGE=1 git fetch --depth 1 origin "$UPSTREAM_REF"
+          GIT_LFS_SKIP_SMUDGE=1 git checkout FETCH_HEAD
+          GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive --depth 1 YARG.Core
+          for p in "$GITHUB_WORKSPACE"/patches-core/*.patch; do echo "Applying $p to YARG.Core"; git -C YARG.Core apply --whitespace=nowarn "$p"; done
+
+      - name: Read the sample with YARG.Core and check Sing as
+        run: |
+          dotnet run --project tests/VocalsTests -c Release \
+            -p:YargCore="$RUNNER_TEMP/yarg/YARG.Core/YARG.Core/YARG.Core.csproj" -- "$RUNNER_TEMP/sample-song"
 
   apk:
     name: Converter APK

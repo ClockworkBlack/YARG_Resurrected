@@ -1,6 +1,7 @@
 // What was chosen on the Song Setup screen, for the game to pick up when the song starts.
 
 using YARG.Core.Song;
+using YARG.Gameplay;
 
 namespace YARG.Menu.SongSetup
 {
@@ -16,6 +17,29 @@ namespace YARG.Menu.SongSetup
         public static double SpanStart { get; private set; }
         public static double SpanEnd   { get; private set; }
 
+        /// <summary>
+        /// Who the vocals player sings as: 0 for everyone (the whole part), otherwise a singer
+        /// (or harmony part) of <see cref="Vocalists"/>, counted from 1.
+        /// </summary>
+        public static int Vocalist { get; private set; }
+
+        private static VocalistParts _vocalists;
+        private static bool _vocalistsRead;
+
+        /// <summary>The singers this song lets a vocals player choose between, or null.</summary>
+        public static VocalistParts Vocalists
+        {
+            get
+            {
+                if (!_vocalistsRead && Song != null)
+                {
+                    _vocalistsRead = true;
+                    _vocalists = VocalistParts.ForSong(Song.ActualLocation, Song.VocalsCount);
+                }
+                return _vocalists;
+            }
+        }
+
         /// <summary>Freestyle guitar. Stays as set until the game is closed.</summary>
         public static bool Freestyle;
 
@@ -29,7 +53,28 @@ namespace YARG.Menu.SongSetup
                 HasSpan = false;
                 SpanStart = 0;
                 SpanEnd = 0;
+                Vocalist = 0;
+                _vocalists = null;
+                _vocalistsRead = false;
             }
+        }
+
+        /// <summary>Moves on to the next singer (after the last comes everyone again).</summary>
+        public static void NextVocalist()
+        {
+            var parts = Vocalists;
+            Vocalist = parts == null ? 0 : (Vocalist + 1) % (parts.Count + 1);
+        }
+
+        public static void ResetVocalist()
+        {
+            Vocalist = 0;
+        }
+
+        /// <summary>The vocalist chosen for this song (0 for everyone, or for any other song).</summary>
+        public static int VocalistFor(SongEntry song)
+        {
+            return song != null && ReferenceEquals(song, Song) ? Vocalist : 0;
         }
 
         public static void SetKeyShift(float semitones)

@@ -61,13 +61,23 @@ final class VocalTest {
             "Folded all my letters", "Never let it go now", "Tell me what you really want",
             "Little by little we come together"};
 
-    private static void song(double lrcLate, boolean rough, String what) throws Exception {
-        System.out.println("  " + what);
-        int sr = 44100;
+    /** The synthetic singers: their audio, the true answers, and a lyrics file for them. */
+    static final class Singers {
+        final int sr = 44100;
+        final List<Line> lines = new ArrayList<>();
+        final String[] names = {"Beyonce", "Kelly", "Michelle"};
+        float[] voice;
+        double duration;
+        String lrc;
+    }
+
+    static Singers singers(double lrcLate, boolean rough, double startAt) {
+        Singers out = new Singers();
+        int sr = out.sr;
         Random rnd = new Random(11);
-        List<Line> lines = new ArrayList<>();
-        String[] singers = {"Beyonce", "Kelly", "Michelle"};
-        double t = 2.0;
+        List<Line> lines = out.lines;
+        String[] singers = out.names;
+        double t = startAt;
         int[] scale = {57, 59, 60, 62, 64, 65, 67, 69, 71, 72};
         for (int i = 0; i < TEXT.length + 1; i++) {
             Line l = new Line();
@@ -105,7 +115,22 @@ final class VocalTest {
             double stamp = l.sung.get(0).start + lrcLate + (rnd.nextDouble() * 0.3 - 0.2);
             lrc.append(Lrc.stamp(stamp)).append(l.text).append('\n');
         }
-        List<Lrc.Line> parsed = Lrc.parse(lrc.toString());
+        out.voice = voice;
+        out.duration = duration;
+        out.lrc = lrc.toString();
+        return out;
+    }
+
+    private static void song(double lrcLate, boolean rough, String what) throws Exception {
+        System.out.println("  " + what);
+        Singers sg = singers(lrcLate, rough, 2.0);
+        int sr = sg.sr;
+        List<Line> lines = sg.lines;
+        String[] singers = sg.names;
+        float[] voice = sg.voice;
+        double duration = sg.duration;
+        String lrc = sg.lrc;
+        List<Lrc.Line> parsed = Lrc.parse(lrc);
         check(parsed.size() == lines.size(), "every line parsed");
 
         VocalAnalyzer an = new VocalAnalyzer(sr);
@@ -195,6 +220,60 @@ final class VocalTest {
         check(v.contains("name 1 = Beyonce") && v.contains("name 3 = Michelle"), "vocalists file names the singers");
         check(v.contains("phrase = " + r.phrases.get(0).start + " " + r.phrases.get(0).end + " 1\n"), "vocalists file lists the phrases");
         check(v.contains(" all\n"), "lines for everyone are marked all");
+    }
+
+    /**
+     * Writes a song folder the way the app does (the slow R&B band, three singers over it) plus
+     * expected.txt with what the game should find in it. tests/VocalsTests loads it with the
+     * game's own chart reader.
+     */
+    static void writeSample(java.io.File dir) throws Exception {
+        SynthBand band = SynthBand.rnb(44100, 138.0, 9);
+        Singers sg = singers(0.0, false, 3.0);
+        float[] mix = band.audio.clone();
+        for (int i = 0; i < Math.min(mix.length, sg.voice.length); i++) mix[i] += 0.8f * sg.voice[i];
+        com.clockworkblack.yargconverter.core.AudioAnalyzer an = new com.clockworkblack.yargconverter.core.AudioAnalyzer(band.sampleRate);
+        for (int i = 0; i < mix.length; i += 4096) an.feed(mix, i, Math.min(4096, mix.length - i));
+        VocalAnalyzer va = new VocalAnalyzer(sg.sr);
+        for (int i = 0; i < sg.voice.length; i += 4096) va.feed(sg.voice, i, Math.min(4096, sg.voice.length - i));
+        SongWriter.Stems stems = new SongWriter.Stems();
+        stems.vocals = va.finish();
+        SongWriter.Result r = SongWriter.analyze(an.finish(), Lrc.parse(sg.lrc), null, stems);
+        SongMeta meta = new SongMeta();
+        meta.title = "Sing As Sample";
+        meta.artist = "Synthetic Trio";
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("cannot create " + dir);
+        SongWriter.writeFolder(dir, meta, r);
+
+        StringBuilder e = new StringBuilder();
+        e.append("phrases ").append(r.vocals.phrases.size()).append('\n');
+        int notes = 0, spoken = 0, slides = 0;
+        for (LyricsCharter.Phrase p : r.vocals.phrases) {
+            for (LyricsCharter.Note n : p.notes) {
+                notes++;
+                if (n.pitch < 0) spoken++;
+                if (n.slide) slides++;
+            }
+        }
+        e.append("notes ").append(notes).append('\n');
+        e.append("spoken ").append(spoken).append('\n');
+        e.append("slides ").append(slides).append('\n');
+        for (int k = 1; k <= r.vocals.vocalists.size(); k++) {
+            String who = r.vocals.vocalists.get(k - 1);
+            int phrases = 0, own = 0;
+            for (LyricsCharter.Phrase p : r.vocals.phrases) {
+                if (p.singers.isEmpty() || p.singers.contains(who)) {
+                    phrases++;
+                    own += p.notes.size();
+                }
+            }
+            e.append("singer ").append(k).append(' ').append(phrases).append(' ').append(own).append(' ').append(who).append('\n');
+        }
+        int hopos = 0;
+        for (com.clockworkblack.yargconverter.core.GuitarCharter.Note n : r.chart.notes.get(3)) if (n.hopo) hopos++;
+        e.append("expert ").append(r.chart.notes.get(3).size()).append(' ').append(hopos).append('\n');
+        java.nio.file.Files.write(new java.io.File(dir, "expected.txt").toPath(), e.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        System.out.print(e);
     }
 
     /** No separated vocals: lines are paced, spoken, never past the next line or the song's end. */
