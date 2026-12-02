@@ -6,12 +6,9 @@ import com.clockworkblack.yargconverter.core.SongMeta;
 import com.clockworkblack.yargconverter.core.SongWriter;
 import com.clockworkblack.yargconverter.core.TempoMap;
 
-import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.StringReader;
-import java.io.StringWriter;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -91,9 +88,7 @@ public final class CoreTest {
                 check(d != 0 || n.lane2 < 0, "no chords on Easy");
             }
         }
-        StringWriter sw = new StringWriter();
-        SongWriter.writeChart(sw, new SongMeta(), r, "song.mp3");
-        validateChart(sw.toString(), 7, false);
+        validateMidi(new SongMeta(), r, false);
     }
 
     /** Inputs with nothing sensible to chart must still produce a valid song, never a crash. */
@@ -115,9 +110,7 @@ public final class CoreTest {
             AudioAnalyzer an = new AudioAnalyzer(sr);
             an.feed(x, 0, x.length);
             SongWriter.Result r = SongWriter.analyze(an.finish(), Lrc.parse("[00:01.00]La la\n[00:30.00]Too late"));
-            StringWriter sw = new StringWriter();
-            SongWriter.writeChart(sw, new SongMeta(), r, "song.wav");
-            validateChart(sw.toString(), -1, true);
+            validateMidi(new SongMeta(), r, false);
             check(r.bpm > 30 && r.bpm < 300, "sane tempo for odd input (" + r.bpm + ")");
         }
     }
@@ -228,9 +221,21 @@ public final class CoreTest {
         SongMeta meta = new SongMeta();
         meta.title = "Test \"Song\"";
         meta.artist = "Tester";
-        StringWriter sw = new StringWriter();
-        SongWriter.writeChart(sw, meta, r, "song.mp3");
-        validateChart(sw.toString(), 7, true);
+        MidiCheck mc = validateMidi(meta, r, true);
+        check(mc.notesPerTrack.containsKey("PART VOCALS"), "lyrics make a vocals track");
+        // Without the separated vocals the lines are paced: never past the next line, and at
+        // an unhurried pace rather than racing ahead.
+        List<long[]> ph = mc.phrases.get("PART VOCALS");
+        if (ph != null && ph.size() == 3) {
+            double[] starts = {5.0, 8.5, 20.0};
+            for (int i = 0; i < 3; i++) {
+                double a = r.tempo.tickToTime(ph.get(i)[0]), b = r.tempo.tickToTime(ph.get(i)[1]);
+                check(Math.abs(a - starts[i]) < 0.03, "line " + i + " starts on its time stamp (" + a + ")");
+                if (i < 2) check(b <= starts[i + 1] - 0.1, "line " + i + " ends before the next line (" + b + ")");
+            }
+            double last = r.tempo.tickToTime(ph.get(2)[1]);
+            check(last - 20.0 >= 0.6 && last - 20.0 <= 1.4, "two-syllable last line is not rushed or dragged (" + (last - 20.0) + " s)");
+        }
     }
 
     private static void burst(float[] x, int sr, double t, double len, double hz, float amp, boolean noise, Random rnd) {
@@ -254,53 +259,28 @@ public final class CoreTest {
         }
     }
 
-    /** Structural check of a .chart file: sections, ordering, and well-formed lines. */
-    private static void validateChart(String text, int expectSections, boolean testTitle) throws Exception {
-        BufferedReader br = new BufferedReader(new StringReader(text));
-        String line;
-        String section = null;
-        long prev = -1;
-        int sections = 0;
-        boolean inPhrase = false;
-        boolean sawTempo = false;
-        while ((line = br.readLine()) != null) {
-            String s = line.trim();
-            if (s.startsWith("[")) {
-                section = s;
-                sections++;
-                prev = -1;
-                continue;
-            }
-            if (s.equals("{") || s.equals("}") || section == null || section.equals("[Song]")) continue;
-            String[] kv = s.split(" = ", 2);
-            check(kv.length == 2, "chart line has key = value: " + s);
-            long tick = Long.parseLong(kv[0]);
-            check(tick >= prev, "ticks never go backwards in " + section + ": " + s);
-            prev = tick;
-            if (section.equals("[SyncTrack]")) {
-                check(kv[1].matches("(TS \\d+|B \\d+)"), "sync line: " + s);
-                if (kv[1].startsWith("B ")) {
-                    if (!sawTempo) check(tick == 0, "first tempo marker at tick 0");
-                    sawTempo = true;
-                }
-            } else if (section.equals("[Events]")) {
-                check(kv[1].matches("E \"[^\"]+\""), "event line: " + s);
-                if (kv[1].contains("phrase_start")) {
-                    check(!inPhrase, "phrase opened twice");
-                    inPhrase = true;
-                } else if (kv[1].contains("phrase_end")) {
-                    check(inPhrase, "phrase closed without opening");
-                    inPhrase = false;
-                } else if (kv[1].startsWith("E \"lyric ")) {
-                    check(inPhrase, "lyric outside a phrase: " + s);
-                }
-            } else {
-                check(kv[1].matches("(N [0-4] \\d+|S 2 \\d+)"), "note line: " + s);
+    /** Writes the song's notes.mid and checks how it is put together. */
+    static MidiCheck validateMidi(SongMeta meta, SongWriter.Result r, boolean testTitle) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        SongWriter.writeMidi(out, meta, r);
+        MidiCheck mc = MidiCheck.of(out.toByteArray());
+        for (String p : mc.problems.subList(0, Math.min(10, mc.problems.size()))) check(false, "notes.mid: " + p);
+        check(mc.resolution == TempoMap.RESOLUTION, "notes.mid resolution");
+        check(mc.notesPerTrack.containsKey("PART GUITAR") && mc.notesPerTrack.containsKey("EVENTS"), "notes.mid has guitar and events: " + mc.notesPerTrack.keySet());
+        int expert = r.noteCount(GuitarCharter.EXPERT);
+        check(mc.expertGuitar.size() == expert, "every Expert note is in notes.mid (" + mc.expertGuitar.size() + " of " + expert + ")");
+        int k = 0;
+        for (GuitarCharter.Note n : r.chart.notes.get(GuitarCharter.EXPERT)) {
+            int[] v = mc.expertGuitar.get(n.tick);
+            if (v == null) continue;
+            int mask = (1 << n.lane) | (n.lane2 >= 0 ? 1 << n.lane2 : 0);
+            if (k++ < 2000) {
+                check(v[0] == mask, "frets of the note at " + n.tick);
+                check(v[1] == (n.hopo ? 5 : 6), "strum / hammer-on marker of the note at " + n.tick);
             }
         }
-        check(sawTempo, "chart has a tempo");
-        check(expectSections < 0 ? sections >= 3 : sections == expectSections, "chart has Song, SyncTrack, Events and four difficulties (got " + sections + ")");
-        if (testTitle && expectSections > 0) check(text.contains("Name = \"Test 'Song'\""), "quotes in the title are made safe");
+        if (testTitle) check("Test \"Song\"".equals(mc.title), "title kept in notes.mid: " + mc.title);
+        return mc;
     }
 
     private static void lyrics() {
@@ -317,6 +297,41 @@ public final class CoreTest {
         List<String> plain = Lrc.plainLines("[Verse 1]\nOne  two\n\n(Chorus)\nThree");
         check(plain.size() == 2 && plain.get(0).equals("One two"), "plain lines skip headers: " + plain);
         check(Lrc.stamp(83.456).equals("[01:23.46]"), "stamp format " + Lrc.stamp(83.456));
+        // Word stamps are kept as word times.
+        check(l.size() == 4 && l.get(0).wordTimes != null && Math.abs(l.get(0).wordTimes[1] - 2.5) < 1e-6
+                && Double.isNaN(l.get(0).wordTimes[0]), "word stamp read as the word's time");
+
+        // Who sings what: headers before their lines, names at the start of lines, groups.
+        String duet = "[ti:Song]\n[Intro]\n[00:01.00]Ooh\n[Verse 1: Beyonc\u00e9]\n[00:05.00]First verse line\n[00:07.00]Second one\n"
+                + "[Chorus: Kelly Rowland & Beyonc\u00e9]\n[00:10.00]Say my name\n[00:12.00][Verse 2: Kelly]\n[00:12.50]Kelly sings this\n"
+                + "[Bridge: All]\n[00:20.00]Everybody now\nMichelle: [00:25.00]not a prefix here\n[00:26.00]Michelle: My line\n[00:28.00]Michelle: Another line\n"
+                + "[00:30.00]Listen: this is a lyric\n[00:32.00][Outro: Destiny's Child]\n[00:33.00]The end";
+        List<Lrc.Line> d = Lrc.creditBandToEveryone(Lrc.parse(duet), "Destiny's Child");
+        String[] expect = {"", "Beyonc\u00e9", "Beyonc\u00e9", "Kelly Rowland|Beyonc\u00e9", "Kelly Rowland", "", "Michelle", "Michelle", "", ""};
+        check(d.size() == expect.length, "duet lines (got " + d.size() + ")");
+        for (int i = 0; i < Math.min(d.size(), expect.length); i++) {
+            check(String.join("|", d.get(i).singers).equals(expect[i]), "singers of line " + i + " '" + d.get(i).text + "': " + d.get(i).singers);
+        }
+        if (d.size() > 7) check(d.get(6).text.equals("My line"), "name taken off the line: " + d.get(6).text);
+        if (d.size() > 8) check(d.get(8).text.equals("Listen: this is a lyric"), "a one-off 'Word:' stays in the lyric: " + d.get(8).text);
+        check(Lrc.singers(d).equals(java.util.Arrays.asList("Beyonc\u00e9", "Kelly Rowland", "Michelle")), "singer list " + Lrc.singers(d));
+
+        // Tap to sync times only the sung lines; the singer headers are put back.
+        String pasted = "[Verse 1: Kelly]\nOne line\nTwo line\n[Chorus: All]\nThree line";
+        String tapped = Lrc.format(java.util.Arrays.asList(new Lrc.Line(1, "One line"), new Lrc.Line(2, "Two line"), new Lrc.Line(3, "Three line")));
+        List<Lrc.Line> back = Lrc.parse(Lrc.restoreHeaders(pasted, tapped));
+        check(back.size() == 3 && back.get(0).singers.equals(java.util.Collections.singletonList("Kelly"))
+                && back.get(1).singers.size() == 1 && back.get(2).singers.isEmpty(), "headers survive tap to sync");
+
+        // Syllables.
+        String[][] syl = {{"baby", "ba|by"}, {"name,", "name,"}, {"love", "love"}, {"little", "lit|tle"}, {"around", "a|round"},
+                {"together", "to|ge|ther"}, {"don't", "don't"}, {"loved", "loved"}, {"wanted", "wan|ted"}, {"(Say", "(Say"},
+                {"everybody", "e|ve|ry|bo|dy"}, {"\u4f60\u597d", "\u4f60\u597d"}, {"I", "I"}};
+        for (String[] c : syl) {
+            String got = String.join("|", com.clockworkblack.yargconverter.core.Syllables.split(c[0]));
+            check(got.equals(c[1]), "syllables of " + c[0] + ": " + got);
+        }
+
         SongMeta m = new SongMeta();
         m.artist = "AC/DC";
         m.title = "What? Why: \"Yes\".";
@@ -343,7 +358,7 @@ public final class CoreTest {
         SongWriter.Result r = SongWriter.analyze(an.finish(), lrc);
         SongMeta meta = new SongMeta();
         meta.title = in.getName();
-        SongWriter.writeFolder(out, meta, r, "song.mp3");
+        SongWriter.writeFolder(out, meta, r);
         System.out.printf("%.1f s, %.2f BPM, %d tempo marker(s), notes E/M/H/X = %d/%d/%d/%d, lyric lines %d, tier %d%n",
                 r.duration, r.bpm, r.tempo.tick.length, r.noteCount(0), r.noteCount(1), r.noteCount(2), r.noteCount(3), r.lyricLines, r.guitarTier);
     }

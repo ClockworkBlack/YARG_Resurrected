@@ -101,6 +101,9 @@ public final class RealSongCheck {
         stems.guitar = StemTest.analyze(mono[StemSplitter.GUITAR], StemSplitter.SAMPLE_RATE);
         stems.melodic = StemTest.analyze(melodic, StemSplitter.SAMPLE_RATE);
         stems.bass = StemTest.analyze(mono[StemSplitter.BASS], StemSplitter.SAMPLE_RATE, true);
+        com.clockworkblack.yargconverter.core.VocalAnalyzer voice = new com.clockworkblack.yargconverter.core.VocalAnalyzer(StemSplitter.SAMPLE_RATE);
+        voice.feed(mono[StemSplitter.VOCALS], 0, total);
+        stems.vocals = voice.finish();
         stems.guitarEnergy = energy[StemSplitter.GUITAR];
         stems.melodicEnergy = StemTest.energy(melodic);
         stems.bassEnergy = energy[StemSplitter.BASS];
@@ -139,7 +142,7 @@ public final class RealSongCheck {
         meta.title = args[3];
         meta.artist = args[4];
         meta.charter = "YARG Converter (auto, CI sample)";
-        SongWriter.writeFolder(new File(args[2]), meta, split, "song.ogg");
+        SongWriter.writeFolder(new File(args[2]), meta, split);
         if (split.noteCount(GuitarCharter.EXPERT) == 0) {
             System.out.println("FAILED: no notes charted");
             System.exit(1);

@@ -1,19 +1,21 @@
 package com.clockworkblack.yargconverter.core;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 
-/** Writes the notes.chart and song.ini files of a YARG song folder. */
+/**
+ * Writes the notes.mid and song.ini files of a YARG song folder (plus vocalists.txt when the
+ * lyrics name their singers). A .mid is used rather than a .chart because only .mid carries a
+ * vocals track that can be sung.
+ */
 public final class SongWriter {
     private SongWriter() {}
 
@@ -27,13 +29,16 @@ public final class SongWriter {
         /** What the guitar chart was made from, in words for the user. */
         public String guitarSource = "the full mix";
         public int bassTier = -1;
-        public List<LyricsCharter.Event> lyrics = new ArrayList<>();
+        /** The vocal part made from the lyrics, or null when there are none. */
+        public LyricsCharter.Result vocals;
         public double bpm;
         public double duration;
         public int lyricLines;
         public int beatsPerMeasure = 4;
         public int guitarTier;
         public long previewMs;
+        /** Vocal difficulty 0..6, or -1 without vocals. */
+        public int vocalsTier = -1;
 
         public int noteCount(int difficulty) {
             return chart.notes.get(difficulty).size();
@@ -53,6 +58,8 @@ public final class SongWriter {
         public Features melodic;
         /** The bass on its own. */
         public Features bass;
+        /** The vocals on their own: used to time the lyrics and give the sung notes their pitch. */
+        public VocalAnalyzer.Track vocals;
         /** Sum of squared samples of each, for comparing how much of the song they make up. */
         public double guitarEnergy, melodicEnergy, bassEnergy, mixEnergy;
     }
@@ -83,8 +90,10 @@ public final class SongWriter {
         r.chart = GuitarCharter.build(f, onsets, r.tempo, r.bpm, options);
         if (stems != null) chartFromStems(r, stems, options);
         if (lyrics != null && !lyrics.isEmpty()) {
-            r.lyrics = LyricsCharter.build(lyrics, r.tempo, f.duration);
-            for (LyricsCharter.Event e : r.lyrics) if (e.text.equals("phrase_start")) r.lyricLines++;
+            r.vocals = LyricsCharter.build(lyrics, r.tempo, f.duration, stems == null ? null : stems.vocals);
+            r.lyricLines = r.vocals.phrases.size();
+            if (r.lyricLines == 0) r.vocals = null;
+            else r.vocalsTier = vocalsTier(r.vocals, r.tempo);
         }
         double nps = f.duration > 1 ? r.noteCount(GuitarCharter.EXPERT) / f.duration : 0;
         r.guitarTier = (int) Math.max(0, Math.min(6, Math.round(nps * 1.1)));
@@ -132,6 +141,23 @@ public final class SongWriter {
         }
     }
 
+    /** Vocal difficulty from how quickly the syllables come and how far the tune moves. */
+    private static int vocalsTier(LyricsCharter.Result v, TempoMap map) {
+        double sung = 0;
+        int notes = 0, leaps = 0, prev = -1;
+        for (LyricsCharter.Phrase p : v.phrases) {
+            sung += map.tickToTime(p.end) - map.tickToTime(p.start);
+            for (LyricsCharter.Note n : p.notes) {
+                notes++;
+                if (n.pitch >= 0 && prev >= 0 && Math.abs(n.pitch - prev) >= 5) leaps++;
+                if (n.pitch >= 0) prev = n.pitch;
+            }
+        }
+        double rate = sung > 0 ? notes / sung : 0;
+        double tier = rate * 0.9 + (notes > 0 ? 6.0 * leaps / notes : 0);
+        return (int) Math.max(0, Math.min(6, Math.round(tier)));
+    }
+
     /** Start of the loudest 30 seconds, used as the song preview in the menu. */
     private static long previewStart(Features f) {
         int n = f.frames();
@@ -152,13 +178,31 @@ public final class SongWriter {
         return Math.max(0, Math.round(f.timeOf(best) * 1000));
     }
 
-    public static void writeFolder(File dir, SongMeta meta, Result r, String audioFileName) throws IOException {
+    /** Name of the file listing who sings which vocal phrase, read by YARG Resurrected's Vocalist option. */
+    public static final String VOCALISTS_FILE = "vocalists.txt";
+    /** Chart files YARG reads; only the one written is kept, or YARG could pick up an old one. */
+    private static final String[] CHART_FILES = {"notes.mid", "notes.midi", "notes.chart", "notes.txt"};
+
+    /** The audio sits next to it as song.mp3 / .ogg / .opus / .wav, which YARG finds by name. */
+    public static void writeFolder(File dir, SongMeta meta, Result r) throws IOException {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Could not create " + dir);
-        try (Writer w = open(new File(dir, "notes.chart"))) {
-            writeChart(w, meta, r, audioFileName);
+        for (String name : CHART_FILES) {
+            File old = new File(dir, name);
+            if (!name.equals("notes.mid") && old.exists() && !old.delete()) throw new IOException("Could not replace " + old);
+        }
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(new File(dir, "notes.mid")))) {
+            writeMidi(out, meta, r);
         }
         try (Writer w = open(new File(dir, "song.ini"))) {
             writeIni(w, meta, r);
+        }
+        File vocalists = new File(dir, VOCALISTS_FILE);
+        if (r.vocals != null && !r.vocals.vocalists.isEmpty()) {
+            try (Writer w = open(vocalists)) {
+                writeVocalists(w, r.vocals);
+            }
+        } else if (vocalists.exists() && !vocalists.delete()) {
+            throw new IOException("Could not replace " + vocalists);
         }
     }
 
@@ -166,93 +210,91 @@ public final class SongWriter {
         return new BufferedWriter(new OutputStreamWriter(new FileOutputStream(f), StandardCharsets.UTF_8));
     }
 
-    private static String quote(String s) {
-        return s.replace("\"", "'").replace("\r", " ").replace("\n", " ").trim();
-    }
+    // Note numbers of a five-fret track: the first fret of each level, and the force markers.
+    private static final int[] FRET_BASE = {60, 72, 84, 96};
+    private static final int FORCE_HOPO = 5, FORCE_STRUM = 6;
+    private static final int STAR_POWER = 116, PHRASE = 105;
+    /** Length written for notes that are not held; YARG treats anything under a third of a beat as not held. */
+    private static final long TAP_LENGTH = 12;
 
-    public static void writeChart(Writer w, SongMeta meta, Result r, String audioFileName) throws IOException {
+    public static void writeMidi(OutputStream out, SongMeta meta, Result r) throws IOException {
         TempoMap map = r.tempo;
-        w.write("[Song]\n{\n");
-        w.write("  Name = \"" + quote(meta.titleOrDefault()) + "\"\n");
-        w.write("  Artist = \"" + quote(meta.artistOrDefault()) + "\"\n");
-        w.write("  Charter = \"" + quote(meta.charter) + "\"\n");
-        if (!meta.album.trim().isEmpty()) w.write("  Album = \"" + quote(meta.album) + "\"\n");
-        if (!meta.year.trim().isEmpty()) w.write("  Year = \", " + quote(meta.year) + "\"\n");
-        w.write("  Offset = 0\n");
-        w.write("  Resolution = " + TempoMap.RESOLUTION + "\n");
-        w.write("  Player2 = bass\n");
-        w.write("  Difficulty = " + r.guitarTier + "\n");
-        w.write("  PreviewStart = " + String.format(Locale.US, "%.2f", r.previewMs / 1000.0) + "\n");
-        w.write("  PreviewEnd = 0\n");
-        if (!meta.genre.trim().isEmpty()) w.write("  Genre = \"" + quote(meta.genre) + "\"\n");
-        w.write("  MediaType = \"cd\"\n");
-        w.write("  MusicStream = \"" + quote(audioFileName) + "\"\n");
-        w.write("}\n");
+        MidiWriter midi = new MidiWriter(TempoMap.RESOLUTION);
 
-        w.write("[SyncTrack]\n{\n");
+        MidiWriter.Track sync = midi.track(meta.titleOrDefault());
         // A short first measure holds any beats before the first real "one".
         int full = map.beatsPerMeasure;
-        long fullTick = map.origin();
-        w.write("  0 = TS " + (map.pickupBeats > 0 ? map.pickupBeats : full) + "\n");
-        boolean wroteFull = map.pickupBeats == 0;
+        sync.timeSignature(0, map.pickupBeats > 0 ? map.pickupBeats : full);
+        if (map.pickupBeats > 0) sync.timeSignature(map.origin(), full);
         for (int i = 0; i < map.tick.length; i++) {
-            if (!wroteFull && map.tick[i] >= fullTick) {
-                w.write("  " + fullTick + " = TS " + full + "\n");
-                wroteFull = true;
-            }
-            w.write("  " + map.tick[i] + " = B " + map.milliBpm[i] + "\n");
+            // .mid stores tempo as microseconds per beat.
+            sync.tempo(map.tick[i], Math.round(6.0e10 / map.milliBpm[i]));
         }
-        if (!wroteFull) w.write("  " + fullTick + " = TS " + full + "\n");
-        w.write("}\n");
 
-        // Global events: practice sections every 16 measures, plus lyrics. At the same tick a
-        // phrase must close before the next opens, and open before its first word.
-        List<Object[]> events = new ArrayList<>();
+        // Practice sections every 16 measures.
+        MidiWriter.Track events = midi.track("EVENTS");
         long endTick = map.timeToTick(r.duration);
         int part = 1;
         for (int m = 0; map.measureStart(m) < endTick; m += 16) {
-            long t = m == 0 ? 0 : map.measureStart(m);
-            events.add(new Object[] {t, 0, "section Part " + part++});
+            events.text(m == 0 ? 0 : map.measureStart(m), "[section Part " + part++ + "]");
         }
-        for (LyricsCharter.Event e : r.lyrics) {
-            int order = e.text.equals("phrase_end") ? 1 : e.text.equals("phrase_start") ? 2 : 3;
-            events.add(new Object[] {e.tick, order, e.text});
-        }
-        Collections.sort(events, new Comparator<Object[]>() {
-            @Override
-            public int compare(Object[] a, Object[] b) {
-                int c = Long.compare((Long) a[0], (Long) b[0]);
-                return c != 0 ? c : Integer.compare((Integer) a[1], (Integer) b[1]);
-            }
-        });
-        w.write("[Events]\n{\n");
-        for (Object[] e : events) w.write("  " + e[0] + " = E \"" + e[2] + "\"\n");
-        w.write("}\n");
 
-        writeInstrument(w, r.chart, GuitarCharter.SECTION_NAMES);
-        if (r.bassChart != null) writeInstrument(w, r.bassChart, BASS_SECTION_NAMES);
+        writeFrets(midi.track("PART GUITAR"), r.chart);
+        if (r.bassChart != null) writeFrets(midi.track("PART BASS"), r.bassChart);
+
+        if (r.vocals != null && !r.vocals.phrases.isEmpty()) {
+            writeVocals(midi.track("PART VOCALS"), r.vocals.phrases, null);
+            List<String> singers = r.vocals.vocalists;
+            // Two or three named singers also get a harmony part each, so that many people can
+            // each sing their own part at once (YARG's Harmony instrument). Lines nobody is
+            // named for are in every part.
+            if (singers.size() >= 2 && singers.size() <= 3) {
+                for (int h = 0; h < singers.size(); h++) {
+                    writeVocals(midi.track("HARM" + (h + 1)), r.vocals.phrases, singers.get(h));
+                }
+            }
+        }
+        midi.write(out);
     }
 
-    private static final String[] BASS_SECTION_NAMES = {"EasyDoubleBass", "MediumDoubleBass", "HardDoubleBass", "ExpertDoubleBass"};
-
-    private static void writeInstrument(Writer w, GuitarCharter.Chart chart, String[] sectionNames) throws IOException {
-        for (int d = GuitarCharter.EXPERT; d >= GuitarCharter.EASY; d--) {
-            List<GuitarCharter.Note> notes = chart.notes.get(d);
-            if (notes.isEmpty()) continue;
-            w.write("[" + sectionNames[d] + "]\n{\n");
-            int sp = 0;
-            List<long[]> phrases = chart.starPower;
-            for (GuitarCharter.Note n : notes) {
-                while (sp < phrases.size() && phrases.get(sp)[0] <= n.tick) {
-                    long[] p = phrases.get(sp++);
-                    if (hasNoteIn(notes, p[0], p[0] + p[1])) w.write("  " + p[0] + " = S 2 " + p[1] + "\n");
-                }
-                int a = n.lane2 >= 0 ? Math.min(n.lane, n.lane2) : n.lane;
-                w.write("  " + n.tick + " = N " + a + " " + n.sustain + "\n");
-                if (n.lane2 >= 0) w.write("  " + n.tick + " = N " + Math.max(n.lane, n.lane2) + " " + n.sustain + "\n");
+    private static void writeFrets(MidiWriter.Track t, GuitarCharter.Chart chart) {
+        for (int d = GuitarCharter.EASY; d <= GuitarCharter.EXPERT; d++) {
+            int base = FRET_BASE[d];
+            for (GuitarCharter.Note n : chart.notes.get(d)) {
+                long end = n.tick + (n.sustain > 0 ? n.sustain : TAP_LENGTH);
+                t.note(n.tick, end, base + n.lane);
+                if (n.lane2 >= 0) t.note(n.tick, end, base + n.lane2);
+                // Every note says outright whether it is strummed or a hammer-on, so the game
+                // never has to guess from how close the notes are.
+                t.note(n.tick, n.tick + 1, base + (n.hopo ? FORCE_HOPO : FORCE_STRUM));
             }
-            w.write("}\n");
         }
+        List<GuitarCharter.Note> expert = chart.notes.get(GuitarCharter.EXPERT);
+        for (long[] p : chart.starPower) {
+            if (hasNoteIn(expert, p[0], p[0] + p[1])) t.note(p[0], p[0] + p[1], STAR_POWER);
+        }
+    }
+
+    /** @param singer only this singer's lines (and everyone's), or null for every line */
+    private static void writeVocals(MidiWriter.Track t, List<LyricsCharter.Phrase> phrases, String singer) {
+        for (LyricsCharter.Phrase p : phrases) {
+            // Harmony parts share one set of phrases (the game takes them from the first part),
+            // so every part marks every line, and only fills in the notes of its own.
+            t.note(p.start, p.end, PHRASE);
+            if (p.starPower) t.note(p.start, p.end, STAR_POWER);
+            if (singer != null && !p.singers.isEmpty() && !p.singers.contains(singer)) continue;
+            int spokenPitch = spokenPitch(p);
+            for (LyricsCharter.Note n : p.notes) {
+                t.lyric(n.tick, n.text);
+                t.note(n.tick, n.end, n.pitch >= 0 ? n.pitch : spokenPitch);
+            }
+        }
+    }
+
+    /** Spoken notes still need a note number; the middle of the line keeps the track's range steady. */
+    private static int spokenPitch(LyricsCharter.Phrase p) {
+        for (LyricsCharter.Note n : p.notes) if (n.pitch >= 0) return n.pitch;
+        return 60;
     }
 
     private static boolean hasNoteIn(List<GuitarCharter.Note> notes, long a, long b) {
@@ -261,6 +303,26 @@ public final class SongWriter {
             if (n.tick >= a) return true;
         }
         return false;
+    }
+
+    /**
+     * Who sings each vocal phrase, by the phrase's start tick in the vocals track. YARG
+     * Resurrected's Song Setup reads this to offer "sing as" a single vocalist.
+     */
+    public static void writeVocalists(Writer w, LyricsCharter.Result vocals) throws IOException {
+        w.write("# Written by YARG Converter for YARG Resurrected (Song Setup > Vocalist).\n");
+        w.write("# name N = singer; phrase = start tick, end tick (PART VOCALS), then the singers' numbers, or \"all\".\n");
+        for (int i = 0; i < vocals.vocalists.size(); i++) {
+            w.write("name " + (i + 1) + " = " + line(vocals.vocalists.get(i)) + "\n");
+        }
+        for (LyricsCharter.Phrase p : vocals.phrases) {
+            StringBuilder who = new StringBuilder();
+            for (String s : p.singers) {
+                int i = vocals.vocalists.indexOf(s);
+                if (i >= 0) who.append(' ').append(i + 1);
+            }
+            w.write("phrase = " + p.start + " " + p.end + (who.length() == 0 ? " all" : who.toString()) + "\n");
+        }
     }
 
     public static void writeIni(Writer w, SongMeta meta, Result r) throws IOException {
@@ -278,7 +340,9 @@ public final class SongWriter {
         w.write("diff_rhythm = -1\n");
         w.write("diff_drums = -1\n");
         w.write("diff_keys = -1\n");
-        w.write("diff_vocals = -1\n");
+        w.write("diff_vocals = " + r.vocalsTier + "\n");
+        boolean harmonies = r.vocals != null && r.vocals.vocalists.size() >= 2 && r.vocals.vocalists.size() <= 3;
+        w.write("diff_vocals_harm = " + (harmonies ? r.vocalsTier : -1) + "\n");
         w.write("delay = 0\n");
         w.write("loading_phrase = Auto-charted from audio by YARG Converter.\n");
     }

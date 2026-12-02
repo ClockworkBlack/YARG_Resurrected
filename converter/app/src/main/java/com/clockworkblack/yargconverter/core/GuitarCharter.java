@@ -49,6 +49,16 @@ public final class GuitarCharter {
     private static final float[] OFF_STRENGTH = {0f, 0f, 0.3f, 0f};
     private static final int[] LANES = {3, 4, 5, 5};
     private static final int[] SUSTAIN_MIN_GAP = {384, 384, 384, 288};
+    // Per difficulty: the shortest time between two notes in seconds, and between two strums of
+    // exactly the same fret(s), which are harder to repeat quickly (above all on a gamepad's
+    // d-pad). Measured in real time, so a stretch where the tempo map runs fast cannot sneak in
+    // notes closer than this.
+    private static final double[] MIN_GAP_SEC = {0.30, 0.20, 0.13, 0.095};
+    private static final double[] SAME_GAP_SEC = {0.36, 0.25, 0.17, 0.14};
+    /** Notes this close after a different fret are hammer-ons (Hard and Expert); anything slower is strummed. */
+    private static final double[] HOPO_SEC = {0, 0, 0.15, 0.17};
+    /** How much stronger a bare drum hit has to be to earn a sixteenth note of its own. */
+    private static final float DRUM_SIXTEENTH = 2.2f;
     // Expert: strength needed on a measure start, a beat, an eighth and a sixteenth. A full band
     // has something on nearly every subdivision; weak in-between sounds are left out so the chart
     // is not a constant stream.
@@ -93,6 +103,8 @@ public final class GuitarCharter {
         /** Second fret of a chord, or -1. */
         public final int lane2;
         public final long sustain;
+        /** True for a hammer-on (played by changing frets, no strum); false for a strummed note. */
+        public boolean hopo;
 
         Note(long tick, int lane, int lane2, long sustain) {
             this.tick = tick;
@@ -352,9 +364,15 @@ public final class GuitarCharter {
         chart.soundGroups = cx.groups;
 
         List<Pick> expert = pickExpert(cx, onsets, chart);
+        // Expert is fretted and spaced first; the easier levels are drawn from what is left.
+        assignFrets(cx, expert, EXPERT);
+        expert = spaceOut(cx, expert, EXPERT);
         for (int d = EASY; d <= EXPERT; d++) {
             List<Pick> picks = d == EXPERT ? expert : reduce(cx, expert, d);
-            assignFrets(cx, picks, d);
+            if (d != EXPERT) {
+                assignFrets(cx, picks, d);
+                picks = spaceOut(cx, picks, d);
+            }
             addSustains(cx, picks, d);
             agreeOnSustains(cx, picks);
             List<Note> notes = new ArrayList<>(picks.size());
@@ -365,6 +383,7 @@ public final class GuitarCharter {
                 if (sustain < TempoMap.RESOLUTION) sustain = 0;
                 notes.add(new Note(p.tick, p.lane, p.lane2, sustain));
             }
+            markHopos(map, notes, d);
             chart.notes.add(notes);
         }
         addStarPower(chart, map, f.duration);
@@ -472,6 +491,7 @@ public final class GuitarCharter {
         int families = cx.familySize.length;
         float[][] pooled = new float[families][slots];
         float[][] present = new float[families][slots];
+        float[][] pitched = new float[families][slots];
         for (int m = 0; m < measures; m++) {
             int fam = cx.family[m];
             if (fam < 0) continue;
@@ -479,6 +499,7 @@ public final class GuitarCharter {
                 if (grids[m][s] == null) continue;
                 pooled[fam][s] += grids[m][s].strength;
                 present[fam][s] += 1f;
+                if (grids[m][s].tonal) pitched[fam][s] += 1f;
             }
         }
 
@@ -499,7 +520,10 @@ public final class GuitarCharter {
                 long tick = map.measureStart(m) + (long) s * grid;
                 int level = levelOf(cx, tick);
                 float strength = pooled[fam][s] / size;
-                if (strength < LEVEL_NEED[level] * cx.threshold) continue;
+                double need = LEVEL_NEED[level] * cx.threshold;
+                // Hi-hats ticking away in sixteenths are rhythm, not something to strum.
+                if (level == 3 && pitched[fam][s] * 2 < present[fam][s]) need *= DRUM_SIXTEENTH;
+                if (strength < need) continue;
                 if (size > 1 && present[fam][s] * 2 < size) continue;
                 picks.add(new Pick(tick, grids[m][s], strength, level));
             }
@@ -585,6 +609,56 @@ public final class GuitarCharter {
         }
         cx.familySize = new int[sizes.size()];
         for (int g = 0; g < cx.familySize.length; g++) cx.familySize[g] = sizes.get(g);
+    }
+
+    /**
+     * Keeps notes far enough apart in real time to be playable: where two come closer than the
+     * level allows, the weaker one goes (a note on the beat beats one between beats).
+     */
+    private static List<Pick> spaceOut(Context cx, List<Pick> picks, int d) {
+        List<Pick> out = new ArrayList<>(picks.size());
+        for (Pick p : picks) {
+            Pick keep = p;
+            while (keep != null && !out.isEmpty()) {
+                Pick q = out.get(out.size() - 1);
+                double gap = cx.map.tickToTime(keep.tick) - cx.map.tickToTime(q.tick);
+                boolean same = keep.lane == q.lane && keep.lane2 == q.lane2;
+                if (gap >= (same ? SAME_GAP_SEC[d] : MIN_GAP_SEC[d])) break;
+                if (rank(keep) > rank(q)) {
+                    out.remove(out.size() - 1);
+                } else {
+                    keep = null;
+                }
+            }
+            if (keep != null) out.add(keep);
+        }
+        return out;
+    }
+
+    private static float rank(Pick p) {
+        float r = p.strength * (p.level == 0 ? 2.0f : p.level == 1 ? 1.6f : p.level == 2 ? 1.25f : 1f);
+        return p.tonal() ? r : r * 0.6f;
+    }
+
+    /**
+     * Decides strum or hammer-on for every note. Only quick moves to a different fret are
+     * hammer-ons; everything else is strummed. Without this, a slow song charted at a slow tempo
+     * turns most of its notes into hammer-ons that trigger early when the next fret is pressed
+     * ahead of time, so the strum that follows counts as a miss.
+     */
+    private static void markHopos(TempoMap map, List<Note> notes, int d) {
+        for (int i = 0; i < notes.size(); i++) {
+            Note n = notes.get(i);
+            n.hopo = false;
+            if (i == 0 || HOPO_SEC[d] <= 0 || n.lane2 >= 0) continue;
+            Note prev = notes.get(i - 1);
+            boolean repeat = prev.lane2 < 0 && prev.lane == n.lane;
+            boolean inChord = prev.lane2 >= 0 && (prev.lane == n.lane || prev.lane2 == n.lane);
+            if (repeat || inChord) continue;
+            if (prev.sustain > 0) continue;
+            double gap = map.tickToTime(n.tick) - map.tickToTime(prev.tick);
+            n.hopo = gap <= HOPO_SEC[d];
+        }
     }
 
     /**
