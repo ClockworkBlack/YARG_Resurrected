@@ -25,6 +25,7 @@
     <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceAnalyzer.cs" Link="Game/VoiceAnalyzer.cs" />
     <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceInput.cs" Link="Game/VoiceInput.cs" />
     <Compile Include="../../overlay/Assets/Script/Audio/Vocals/VoiceMic.cs" Link="Game/VoiceMic.cs" />
+    <Compile Include="../../overlay/Assets/Script/Gameplay/VocalBattle/HookFinder.cs" Link="Game/HookFinder.cs" />
 
     <!-- YARG's original pitch tracker, to compare against -->
     <Compile Include="$(YargProjectDir)/Assets/Script/Audio/PitchDetection/PitchTracker.cs" Link="Game/PitchTracker.cs" />

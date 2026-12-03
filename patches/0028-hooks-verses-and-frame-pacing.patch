@@ -1,0 +1,128 @@
+diff --git a/Assets/Script/Gameplay/GameManager.Loading.cs b/Assets/Script/Gameplay/GameManager.Loading.cs
+index 8f44012..f099d1f 100644
+--- a/Assets/Script/Gameplay/GameManager.Loading.cs
++++ b/Assets/Script/Gameplay/GameManager.Loading.cs
+@@ -612,6 +612,9 @@ namespace YARG.Gameplay
+ 
+                 // The sing-off's scoreboard
+                 YARG.Gameplay.VocalBattle.SingOff.Begin(this);
++
++                // A steady frame rate on phones, however many players there are
++                YARG.Gameplay.FramePacer.Begin(this, _players.Count);
+             }
+             catch (Exception ex)
+             {
+diff --git a/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs b/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
+index aebca82..0b57d92 100644
+--- a/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
++++ b/Assets/Script/Menu/DifficultySelect/DifficultySelectMenu.cs
+@@ -356,7 +356,7 @@ namespace YARG.Menu.DifficultySelect
+                 // singer (this row was Rap Mode, Sing-Off and Whose Lines)
+                 if (player.Profile.GameMode == GameMode.Vocals)
+                 {
+-                    _nextHint = "How you take on the song: all of it, one artist's part, or trading lines or bars with another singer, scored head to head.";
++                    _nextHint = "How you take on the song: all of it, only its hooks or only its verses, one artist's part, or trading lines or bars with another singer, scored head to head.";
+                     CreateItem("Vocal Challenge", VocalChallengeText(), _lastMenuState == State.VocalChallenge, () =>
+                     {
+                         _menuState = State.VocalChallenge;
+@@ -799,7 +799,13 @@ namespace YARG.Menu.DifficultySelect
+                 return artists[chosen].Name + "'s part" + (against ? "\nArtist against artist" : string.Empty);
+             }
+ 
+-            return IsTrading(artists) ? TradeLabel(settings.SingOffTurnLength.Value) : "Whole song";
++            if (IsTrading(artists))
++            {
++                return TradeLabel(settings.SingOffTurnLength.Value);
++            }
++
++            return YARG.Gameplay.VocalBattle.VocalParts.SectionLabel(
++                YARG.Gameplay.VocalBattle.VocalParts.SectionOf(CurrentPlayer.Profile));
+         }
+ 
+         private void SetVocalInstrument(YargPlayer player, Instrument instrument)
+@@ -846,20 +852,44 @@ namespace YARG.Menu.DifficultySelect
+             string reselect = _reselectChallenge;
+             _reselectChallenge = null;
+ 
+-            bool whole = chosen < 0 && !trading;
+-            _nextHint = "You do the whole song: every verse, hook and ad-lib.";
+-            CreateItem("Whole song" + CurrentMark(whole), whole && reselect == null, () =>
++            var section = YARG.Gameplay.VocalBattle.VocalParts.SectionOf(player.Profile);
++            bool free = chosen < 0 && !trading;
++
++            // The whole song, or only its hooks, or only its verses
++            foreach (var each in new[]
++                     {
++                         YARG.Gameplay.VocalBattle.VocalSection.Whole,
++                         YARG.Gameplay.VocalBattle.VocalSection.Hooks,
++                         YARG.Gameplay.VocalBattle.VocalSection.Verses,
++                     })
+             {
+-                // (Left on while another singer still has an artist: that is their battle setting)
+-                if (trading || !AnySingerHasArtist(artists, player))
++                var pick = each;
++                bool current = free && section == pick;
++                _nextHint = pick switch
+                 {
+-                    SetSingOff(false);
+-                }
+-                YARG.Gameplay.VocalBattle.VocalParts.SetGuessedArtist(player.Profile, song, -1);
+-                SetVocalInstrument(player, Instrument.Vocals);
+-                _menuState = State.Main;
+-                UpdateForPlayer();
+-            });
++                    YARG.Gameplay.VocalBattle.VocalSection.Hooks =>
++                        "You sing the hooks only: the choruses and lines that come round again. The verses play and scroll past in " +
++                        "another color without counting against you. Stays on for every song until you change it. Leaves no high score.",
++                    YARG.Gameplay.VocalBattle.VocalSection.Verses =>
++                        "You sing the verses only (the solos): everything but the hooks. The hooks play and scroll past in another color " +
++                        "without counting against you. Two singers can split a song this way: one on hooks, one on verses. Leaves no high score.",
++                    _ => "You do the whole song: every verse, hook and ad-lib.",
++                };
++                CreateItem(YARG.Gameplay.VocalBattle.VocalParts.SectionLabel(pick) + CurrentMark(current),
++                    current && reselect == null, () =>
++                {
++                    // (Left on while another singer still has an artist: that is their battle setting)
++                    if (trading || !AnySingerHasArtist(artists, player))
++                    {
++                        SetSingOff(false);
++                    }
++                    YARG.Gameplay.VocalBattle.VocalParts.SetGuessedArtist(player.Profile, song, -1);
++                    YARG.Gameplay.VocalBattle.VocalParts.SetSection(player.Profile, pick);
++                    SetVocalInstrument(player, Instrument.Vocals);
++                    _menuState = State.Main;
++                    UpdateForPlayer();
++                });
++            }
+ 
+             // One artist's part. A song with a part for each artist has their real lines; any other
+             // song with two or three artists has its verses dealt out between them.
+@@ -881,6 +911,7 @@ namespace YARG.Menu.DifficultySelect
+                         SetSingOff(false);
+                     }
+ 
++                    YARG.Gameplay.VocalBattle.VocalParts.SetSection(player.Profile, YARG.Gameplay.VocalBattle.VocalSection.Whole);
+                     if (choice.Guessed)
+                     {
+                         SetVocalInstrument(player, Instrument.Vocals);
+@@ -953,6 +984,7 @@ namespace YARG.Menu.DifficultySelect
+                             if (other.Profile.GameMode == GameMode.Vocals)
+                             {
+                                 YARG.Gameplay.VocalBattle.VocalParts.SetGuessedArtist(other.Profile, song, -1);
++                                YARG.Gameplay.VocalBattle.VocalParts.SetSection(other.Profile, YARG.Gameplay.VocalBattle.VocalSection.Whole);
+                                 SetVocalInstrument(other, Instrument.Vocals);
+                             }
+                         }
+diff --git a/ProjectSettings/ProjectSettings.asset b/ProjectSettings/ProjectSettings.asset
+index c4d2d77..20baf1c 100644
+--- a/ProjectSettings/ProjectSettings.asset
++++ b/ProjectSettings/ProjectSettings.asset
+@@ -69,7 +69,7 @@ PlayerSettings:
+   disableDepthAndStencilBuffers: 0
+   androidStartInFullscreen: 1
+   androidRenderOutsideSafeArea: 1
+-  androidUseSwappy: 0
++  androidUseSwappy: 1
+   androidDisplayOptions: 1
+   androidBlitType: 0
+   androidResizeableActivity: 1

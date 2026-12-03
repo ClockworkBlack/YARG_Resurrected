@@ -174,6 +174,40 @@ namespace YARG.Gameplay.VocalBattle
             }
         }
 
+        // Which lines each profile sings: the whole song, its hooks or its verses (for the session,
+        // on every song, until changed)
+        private static readonly Dictionary<Guid, VocalSection> _section = new();
+
+        /// <summary>Whether a profile sings the whole song, only its hooks, or only its verses.</summary>
+        public static VocalSection SectionOf(YargProfile profile)
+        {
+            return profile != null && _section.TryGetValue(profile.Id, out var section) ? section : VocalSection.Whole;
+        }
+
+        public static void SetSection(YargProfile profile, VocalSection section)
+        {
+            if (profile == null)
+            {
+                return;
+            }
+
+            if (section == VocalSection.Whole)
+            {
+                _section.Remove(profile.Id);
+            }
+            else
+            {
+                _section[profile.Id] = section;
+            }
+        }
+
+        public static string SectionLabel(VocalSection section) => section switch
+        {
+            VocalSection.Hooks => "Hooks only",
+            VocalSection.Verses => "Verses only",
+            _ => "Whole song",
+        };
+
         public static bool HasNames(SongEntry song)
         {
             return NamesFor(song).Length >= 2;

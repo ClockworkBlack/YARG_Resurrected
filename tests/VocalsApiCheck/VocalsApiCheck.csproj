@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <Compile Include="../../overlay/Assets/Script/Audio/Vocals/*.cs" LinkBase="Vocals" />
+    <Compile Include="../../overlay/Assets/Script/Gameplay/VocalBattle/HookFinder.cs" LinkBase="VocalBattle" />
   </ItemGroup>
 
 </Project>

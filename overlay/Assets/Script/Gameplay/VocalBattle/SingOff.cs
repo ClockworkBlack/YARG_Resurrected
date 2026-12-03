@@ -7,6 +7,7 @@ using YARG.Core.Chart;
 using YARG.Core.Extensions;
 using YARG.Core.Logging;
 using YARG.Gameplay.Player;
+using YARG.Menu.Persistent;
 using YARG.Player;
 using YARG.Settings;
 
@@ -176,7 +177,8 @@ namespace YARG.Gameplay.VocalBattle
                         SetupArtists(chart, singers);
                     }
                 }
-                else if (!SetupVerses(gameManager.Song, chart, singers, battle) && battle)
+                else if (!SetupVerses(gameManager.Song, chart, singers, battle) &&
+                         !SetupSections(chart, singers) && battle)
                 {
                     SetupTurns(chart, singers);
                 }
@@ -361,6 +363,140 @@ namespace YARG.Gameplay.VocalBattle
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// A singer chose to sing only the song's hooks, or only its verses: the lines are split into
+        /// a hooks part and a verses part (HookFinder), each singer sings the part they chose, and
+        /// the other part plays and scrolls past in its own color without counting. A singer who
+        /// kept the whole song gets a third part with every line. False when nobody chose that, or
+        /// the song can't be split (one part has nothing to sing).
+        /// </summary>
+        private static bool SetupSections(SongChart chart, List<YargPlayer> singers)
+        {
+            bool chosen = false;
+            foreach (var singer in singers)
+            {
+                chosen |= VocalParts.SectionOf(singer.Profile) != VocalSection.Whole;
+            }
+
+            var source = chart.Vocals;
+            if (!chosen || source.Parts.Count < 1 || CountSungPhrases(source.Parts[0]) < 4)
+            {
+                return false;
+            }
+
+            var original = source.Parts[0];
+            int n = original.NotePhrases.Count;
+            var texts = new List<string>(n);
+            var sung = new List<bool>(n);
+            var names = new List<string>(n);
+            var text = new System.Text.StringBuilder();
+            foreach (var phrase in original.NotePhrases)
+            {
+                text.Clear();
+                foreach (var lyric in phrase.Lyrics)
+                {
+                    text.Append(lyric.Text).Append(lyric.JoinOrHyphenateWithNext ? "" : " ");
+                }
+                texts.Add(text.ToString());
+                sung.Add(IsSung(phrase));
+                names.Add(SectionAt(chart.Sections, phrase.Time + 0.05));
+            }
+
+            var hook = HookFinder.Hooks(texts, sung, names);
+            int hookLines = 0, verseLines = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (!sung[i]) continue;
+                if (hook[i]) hookLines++;
+                else verseLines++;
+            }
+
+            if (hookLines == 0 || verseLines == 0)
+            {
+                ToastManager.ToastInformation(hookLines == 0
+                    ? "No hook found in this song (no lines that come round again): you sing the whole song."
+                    : "This song is all hook: you sing the whole song.");
+                return false;
+            }
+
+            // Parts: 0 = hooks, 1 = verses, and 2 = everything when a singer kept the whole song
+            bool anyWhole = false;
+            foreach (var singer in singers)
+            {
+                anyWhole |= VocalParts.SectionOf(singer.Profile) == VocalSection.Whole;
+            }
+            int count = anyWhole ? 3 : 2;
+
+            var notePhrases = new List<VocalsPhrase>[count];
+            var staticPhrases = new List<VocalsPhrase>[count];
+            for (int p = 0; p < count; p++)
+            {
+                notePhrases[p] = new List<VocalsPhrase>();
+                staticPhrases[p] = new List<VocalsPhrase>();
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                AddTo(notePhrases, staticPhrases, Rebuild(original.NotePhrases[i], hook[i] ? 0 : 1), hook[i] ? 0 : 1);
+                if (anyWhole)
+                {
+                    AddTo(notePhrases, staticPhrases, Rebuild(original.NotePhrases[i], 2), 2);
+                }
+            }
+
+            var parts = new List<VocalsPart>(count);
+            for (int p = 0; p < count; p++)
+            {
+                parts.Add(new VocalsPart(true, notePhrases[p], staticPhrases[p],
+                    original.OtherPhrases.Duplicate(), original.TextEvents.Duplicate()));
+            }
+
+            foreach (var singer in singers)
+            {
+                _partOf[singer] = VocalParts.SectionOf(singer.Profile) switch
+                {
+                    VocalSection.Hooks => 0,
+                    VocalSection.Verses => 1,
+                    _ => 2,
+                };
+            }
+
+            _splitTrack = new VocalsTrack(Instrument.Harmony, parts, source.RangeShifts.Duplicate(), source.Animations);
+            YargLogger.LogFormatInfo("Vocals: {0} hook lines and {1} verse lines", hookLines, verseLines);
+            return true;
+        }
+
+        private static void AddTo(List<VocalsPhrase>[] notePhrases, List<VocalsPhrase>[] staticPhrases, VocalsPhrase copy, int part)
+        {
+            var list = notePhrases[part];
+            if (list.Count > 0)
+            {
+                var previous = list[list.Count - 1].PhraseParentNote;
+                copy.PhraseParentNote.PreviousNote = previous;
+                previous.NextNote = copy.PhraseParentNote;
+            }
+
+            list.Add(copy);
+            staticPhrases[part].Add(copy.Clone());
+        }
+
+        /// <summary>The name of the practice section playing at <paramref name="time"/>, or null.</summary>
+        private static string SectionAt(List<Section> sections, double time)
+        {
+            string name = null;
+            if (sections == null)
+            {
+                return null;
+            }
+
+            foreach (var section in sections)
+            {
+                if (section.Time > time) break;
+                name = section.Name;
+            }
+            return name;
         }
 
         /// <summary>The song's lines are dealt out between the two sides in turns.</summary>

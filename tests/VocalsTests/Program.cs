@@ -58,6 +58,8 @@ namespace VocalsTests
                 TimingTests.Run();
                 Console.WriteLine("-- Scoring rules --");
                 EngineTests.Run();
+                Console.WriteLine("-- Hooks and verses --");
+                HookTests.Run();
                 Console.WriteLine("-- Whole songs --");
                 SingerTests.Run();
             }

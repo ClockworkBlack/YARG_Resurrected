@@ -15,10 +15,13 @@ BASS callbacks, `/storage/emulated/0/YARG/songs`, touch controls, the all-files-
 - the **phone's own mic** for vocals, a **USB mic and the built-in mic at the same time**, plus **other phones as
   controllers and mics** over Wi-Fi (see below),
 - **vocals as a game of their own**: pick an artist's lines on two-singer songs, and a **sing-off** mode,
-- **Vocal Challenge**: sing the whole song, one artist's part on any song with two or three artists, or trade lines with
+- **Vocal Challenge**: sing the whole song, only its hooks or only its verses, one artist's part on any song with two or three artists, or trade lines with
   another singer; lyrics that are readable while singing; tidy song names in the menus (see below),
 - **fairer singing scores** and a **Challenge Mode** (now shown as **Strict Judging**) for vocals that makes you really sing the song (see below),
 - a controller-type prompt on Android (gamepad / CRKD guitar / other guitar),
+- **steady frame pacing on phones**: Android frame pacing is on, and during a song the frame rate steps down from a
+  120 Hz screen's 120 to an even 60 when the phone can't hold it (three or more players start at 60), so several
+  players get a smooth picture instead of one that hitches; the FPS cap setting applies again after the song,
 - a **Deep Music Mode** modifier: guitar and bass cover the whole song (see below),
 - CI that publishes the APK as a GitHub Release.
 
@@ -378,6 +381,11 @@ The words above the notes used to fly past in small grey italics. Now:
 A singer's screen before a song has one row, **Vocal Challenge**, with everything in one list:
 
 - **Whole song**: every verse, hook and ad-lib.
+- **Hooks only** / **Verses only**: sing just the choruses (the lines that come round again), or
+  just the verses (the solos), while the other part plays and scrolls past in another color
+  without counting. A chart that names its chorus sections is followed; otherwise the hook is the
+  run of lines sung more than once. Two singers can split a song this way, one on hooks and one on
+  verses. The choice stays for every song until changed; such a run leaves no high score.
 - **<Artist>'s part**, one row for each artist of the song. On a song that has a part for each
   artist (a Rock Band harmony chart, or a converted song with `vocal_parts.txt`) these are the
   artist's real lines. On **any other song credited to two or three artists** ("A & B", "A ft. B",
