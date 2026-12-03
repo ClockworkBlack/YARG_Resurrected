@@ -144,7 +144,7 @@ namespace YARG.Gameplay
 
         private void SetRate(int rate, string why)
         {
-            YargLogger.LogFormatInfo("Frame pacing: {0} fps for a steady picture ({1})", rate, why);
+            YargLogger.LogInfo("Frame pacing: " + rate + " fps for a steady picture (" + why + ")");
             _rate = rate;
             Application.targetFrameRate = rate;
         }
